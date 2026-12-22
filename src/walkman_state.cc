@@ -161,9 +161,10 @@ namespace cw
 
 				if (snap.hasTrack && !snap.pausedByUser && !yield.shouldYieldFull &&
 					mUiMode.load() == static_cast<int>(WalkmanUiMode::PickerOpen) &&
-					!mPointerMode.load() &&
-					(nowMs - mLastInteractMs) >= static_cast<uint64_t>(mCfg.autoMinimizeSec * 1000.0f))
+					!mPlaylistExpanded.load() &&
+					(nowMs - mLastInteractMs) >= static_cast<uint64_t>(std::max(mCfg.autoMinimizeSec, 5.0f) * 1000.0f))
 				{
+					mPointerMode.store(false, std::memory_order_release);
 					mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
 				}
 				if (mAudio->ConsumeNaturalFinish()) wantNext = true;
@@ -182,12 +183,15 @@ namespace cw
 		{
 			if (mAnim) mAnim->TriggerPutOn();
 			if (mAudio && mCfg.clickSfx) mAudio->PlayClickSfx(true);
+			mPlaylistExpanded.store(false, std::memory_order_release);
+			mPointerMode.store(true, std::memory_order_release); // Cursor ready immediately to click player/playlist!
 			mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
 			MarkInteractionLocked(nowMs);
 		}
 		else if (cur == WalkmanUiMode::PickerOpen)
 		{
 			mPointerMode.store(false, std::memory_order_release);
+			mPlaylistExpanded.store(false, std::memory_order_release);
 			if (hasTrack)
 			{
 				mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
@@ -201,6 +205,7 @@ namespace cw
 		}
 		else
 		{
+			mPointerMode.store(true, std::memory_order_release);
 			mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
 			MarkInteractionLocked(nowMs);
 		}
@@ -210,6 +215,7 @@ namespace cw
 	{
 		std::lock_guard<std::mutex> lk(mMutex);
 		mPointerMode.store(false, std::memory_order_release);
+		mPlaylistExpanded.store(false, std::memory_order_release);
 		if (mAudio)
 		{
 			mAudio->Stop();
@@ -228,10 +234,12 @@ namespace cw
 		if (cur == WalkmanUiMode::PickerOpen)
 		{
 			mPointerMode.store(false, std::memory_order_release);
+			mPlaylistExpanded.store(false, std::memory_order_release);
 			mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
 		}
 		else if (cur == WalkmanUiMode::PlayingMinimized)
 		{
+			mPointerMode.store(true, std::memory_order_release);
 			mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
 			MarkInteractionLocked(nowMs);
 		}
@@ -354,6 +362,63 @@ namespace cw
 		MarkInteractionLocked(nowMs);
 	}
 
+	void WalkmanController::ToggleLikeGlobal(size_t idx, uint64_t nowMs)
+	{
+		std::lock_guard<std::mutex> lk(mMutex);
+		if (idx >= mLib.tracks.size()) return;
+		const std::string& rel = mLib.tracks[idx].relPathUtf8;
+		if (mLiked.count(rel)) mLiked.erase(rel); else mLiked.insert(rel);
+		std::vector<std::string> vec(mLiked.begin(), mLiked.end());
+		SavePlaylist(mMusicRoot, "Liked", vec);
+		MarkInteractionLocked(nowMs);
+	}
+
+	void WalkmanController::SetPlaylistExpanded(bool expanded, uint64_t nowMs)
+	{
+		mPlaylistExpanded.store(expanded, std::memory_order_release);
+		std::lock_guard<std::mutex> lk(mMutex);
+		MarkInteractionLocked(nowMs);
+	}
+
+	void WalkmanController::TogglePlaylistExpanded(uint64_t nowMs)
+	{
+		const bool next = !mPlaylistExpanded.load(std::memory_order_acquire);
+		mPlaylistExpanded.store(next, std::memory_order_release);
+		std::lock_guard<std::mutex> lk(mMutex);
+		MarkInteractionLocked(nowMs);
+	}
+
+	void WalkmanController::SetPlaylistByName(const std::string& name, uint64_t nowMs)
+	{
+		std::lock_guard<std::mutex> lk(mMutex);
+		if (std::find(mPlaylists.begin(), mPlaylists.end(), name) == mPlaylists.end()) return;
+		mActivePlaylist = name;
+		mCfg.lastPlaylist = name;
+		mConfigDirty = true;
+		RebuildQueueLocked(static_cast<uint32_t>(nowMs));
+		MarkInteractionLocked(nowMs);
+	}
+
+	void WalkmanController::SeekFraction(float frac01, uint64_t nowMs)
+	{
+		std::lock_guard<std::mutex> lk(mMutex);
+		if (!mAudio) return;
+		auto snap = mAudio->GetSnapshot();
+		if (!snap.hasTrack || snap.durationSec <= 0.0) return;
+		double t = std::clamp(static_cast<double>(frac01), 0.0, 1.0) * snap.durationSec;
+		mAudio->SeekSeconds(t);
+		MarkInteractionLocked(nowMs);
+	}
+
+	void WalkmanController::SetVolumePct(int pct0to100, uint64_t nowMs)
+	{
+		std::lock_guard<std::mutex> lk(mMutex);
+		mCfg.volume = std::clamp(pct0to100, 0, 100);
+		mConfigDirty = true;
+		if (mAudio) mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+		MarkInteractionLocked(nowMs);
+	}
+
 	void WalkmanController::SetPointerMode(bool on) { mPointerMode.store(on, std::memory_order_release); }
 
 	WalkmanSnapshot WalkmanController::GetSnapshot()
@@ -362,6 +427,7 @@ namespace cw
 		std::lock_guard<std::mutex> lk(mMutex);
 		s.uiMode = static_cast<WalkmanUiMode>(mUiMode.load(std::memory_order_acquire));
 		s.pointerMode = mPointerMode.load(std::memory_order_acquire);
+		s.playlistExpanded = mPlaylistExpanded.load(std::memory_order_acquire);
 		s.config = mCfg;
 		s.playlists = mPlaylists;
 		s.activePlaylist = mActivePlaylist;

@@ -111,9 +111,16 @@ int main()
 	ctrl.Init(tmpRoot.wstring(), nullptr, &anim);
 	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "Starts Off");
 	ctrl.OnToggleHotkey(100);
-	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen, "H opens Picker");
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen, "H opens top-right Music Player");
+	CHECK(ctrl.IsPointerMode() && !ctrl.IsPlaylistExpanded(), "Player opens with cursor ready and playlist collapsed");
+	ctrl.TogglePlaylistExpanded(150);
+	CHECK(ctrl.IsPlaylistExpanded(), "Clicking player/Playlist button expands playlist drawer");
+	ctrl.SetPlaylistByName("TestList", 200);
+	CHECK(ctrl.GetSnapshot().activePlaylist == "TestList", "Playlist tab switch updates active playlist");
+	ctrl.OnToggleMinimize(250);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PlayingMinimized && !ctrl.IsPointerMode() && !ctrl.IsPlaylistExpanded(), "Minimize releases cursor and collapses playlist");
 	ctrl.OnStopAndClose();
-	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "X closes back to Off");
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off && !ctrl.IsPointerMode(), "X closes back to Off and releases cursor");
 	CHECK(WriteTestWav(musicDir / L"02 - Second_Signal.wav"), "Write second WAV for live rescan");
 	ctrl.RescanLibrary();
 	CHECK(ctrl.GetSnapshot().tracks.size() == 2, "RescanLibrary picks up newly dropped songs live");

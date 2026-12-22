@@ -26,6 +26,7 @@ namespace cw
 	{
 		WalkmanUiMode uiMode = WalkmanUiMode::Off;
 		bool pointerMode = false;
+		bool playlistExpanded = false; // Click player / Playlist button to open track drawer
 		bool hasTrack = false;
 		bool isPlaying = false;
 		bool pausedByUser = false;
@@ -68,8 +69,15 @@ namespace cw
 		void ToggleShuffle(uint64_t nowMs);
 		void CycleRepeat(uint64_t nowMs);
 		void ToggleLikeSelected(uint64_t nowMs);
+		void ToggleLikeGlobal(size_t idx, uint64_t nowMs);
+		void SetPlaylistExpanded(bool expanded, uint64_t nowMs);
+		void TogglePlaylistExpanded(uint64_t nowMs);
+		void SetPlaylistByName(const std::string& name, uint64_t nowMs);
+		void SeekFraction(float frac01, uint64_t nowMs);
+		void SetVolumePct(int pct0to100, uint64_t nowMs);
 		void SetPointerMode(bool on);
 		bool IsPointerMode() const { return mPointerMode.load(std::memory_order_acquire); }
+		bool IsPlaylistExpanded() const { return mPlaylistExpanded.load(std::memory_order_acquire); }
 		WalkmanUiMode GetUiMode() const { return static_cast<WalkmanUiMode>(mUiMode.load(std::memory_order_acquire)); }
 
 		WalkmanSnapshot GetSnapshot();
@@ -106,5 +114,6 @@ namespace cw
 		YieldReason mYieldReason = YieldReason::None;
 		std::atomic<int> mUiMode{ 0 };
 		std::atomic<bool> mPointerMode{ false };
+		std::atomic<bool> mPlaylistExpanded{ false };
 	};
 }
