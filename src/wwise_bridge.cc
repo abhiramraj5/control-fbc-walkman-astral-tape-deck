@@ -19,9 +19,9 @@ namespace cw
 {
 	namespace
 	{
-		// Exact Wwise SDK layout (36 bytes): position at offset 0x00
+		// Exact Wwise SDK AkTypes.h layout (36 bytes): orientationFront (0x00), orientationTop (0x0C), position (0x18)!
 		struct AkVec3 { float x, y, z; };
-		struct AkTransform { AkVec3 position; AkVec3 orientationFront; AkVec3 orientationTop; };
+		struct AkTransform { AkVec3 orientationFront; AkVec3 orientationTop; AkVec3 position; };
 		constexpr int kAkSuccess = 1;
 
 		using MuteBgMusicFn = void(*)(bool);
@@ -34,6 +34,7 @@ namespace cw
 		using SoundMgrPostAnsiFn = uint32_t(*)(void*, const char*, int);
 		using DlgGetInstFn = void*(*)();
 		using DlgIsActiveFn = bool(*)(void*, uint32_t);
+		using DlgGetFloatFn = float(*)(void*, uint32_t);
 		using DlgPlayFn = uint32_t(*)(void*, uint32_t, uint64_t, void*, int);
 
 		// Wwise 3D spatial query exports (true Jesse-distance + wall-occlusion auto-volume!)
@@ -59,6 +60,8 @@ namespace cw
 		SoundMgrPostAnsiFn gOrigSoundMgrPostA = nullptr;
 		DlgGetInstFn gDlgGetInst = nullptr;
 		DlgIsActiveFn gDlgIsActive = nullptr;
+		DlgGetFloatFn gDlgGetDuration = nullptr;
+		DlgGetFloatFn gDlgGetElapsed = nullptr;
 		DlgPlayFn gOrigDlgPlay = nullptr;
 
 		QueryGetPosFn gQGetPos = nullptr;
@@ -101,6 +104,9 @@ namespace cw
 
 		std::atomic<uint32_t> gLastDialogueLineId{ 0 };
 		std::atomic<uint64_t> gLastDialogueStartMs{ 0 };
+		std::atomic<float> gLastDialogueDurSec{ 0.0f };
+		std::atomic<bool> gLastDlgDuckActive{ false };
+		std::atomic<int> gLoggedDlgLines{ 0 };
 		std::atomic<bool> gHooksInstalled{ false };
 		std::atomic<bool> gLoggedFirstEvent{ false };
 		std::atomic<bool> gLoggedFirstEventId{ false };
@@ -301,12 +307,15 @@ namespace cw
 					}
 					hasAudible = true;
 				}
-				// Throttled live telemetry (every 4s while within 18m) to confirm exact distances & occlusion!
-				if (dist <= 18.0f && (pr.lastLogMs == 0 || (nowMs - pr.lastLogMs >= 4000ull)))
+				// Throttled live telemetry (every 4s while within 25m) to verify real 3D meters & occlusion!
+				if (dist <= 25.0f && (pr.lastLogMs == 0 || (nowMs - pr.lastLogMs >= 4000ull)))
 				{
 					pr.lastLogMs = nowMs;
-					log::Info("PropDist '%s': dist=%.1fm obs=%.2f occ=%.2f sOcc=%.2f rad=%.1fm -> gain=%.2f",
-						pr.name.c_str(), dist, obsOut, rawOcc, pr.smoothedOcc, maxRad, scale);
+					log::Info("PropDist '%s': dist=%.1fm em=(%.1f,%.1f,%.1f) l=(%.1f,%.1f,%.1f) obs=%.2f occ=%.2f sOcc=%.2f rad=%.1fm -> gain=%.2f",
+						pr.name.c_str(), dist,
+						emTx.position.x, emTx.position.y, emTx.position.z,
+						lPos.x, lPos.y, lPos.z,
+						obsOut, rawOcc, pr.smoothedOcc, maxRad, scale);
 				}
 			}
 			return hasAudible;
@@ -389,11 +398,30 @@ namespace cw
 		uint32_t HookDlgPlay(void* self, uint32_t lineId, uint64_t goId, void* extSrc, int unk)
 		{
 			const uint32_t ret = gOrigDlgPlay(self, lineId, goId, extSrc, unk);
-			if (!gLoggedFirstDlg.exchange(true, std::memory_order_relaxed))
-				log::Info("WwiseBridge live proof: first DialogueManager::playDialogueLine id=%u", ret != 0 ? ret : lineId);
 			const uint32_t trackedId = ret != 0 ? ret : lineId;
-			gLastDialogueLineId.store(trackedId, std::memory_order_release);
-			gLastDialogueStartMs.store(NowMs(), std::memory_order_release);
+			if (!gLoggedFirstDlg.exchange(true, std::memory_order_relaxed))
+				log::Info("WwiseBridge live proof: first DialogueManager::playDialogueLine id=%u", trackedId);
+
+			// Filter out Jesse's short levitate/jump/dash/combat exertion grunts (<2.6s) when NOT in an NPC conversation!
+			float dur = (gDlgGetDuration && self && trackedId != 0) ? gDlgGetDuration(self, trackedId) : 0.0f;
+			bool inConv = false;
+			if (gInputGetInst && gInputIsConvOn)
+			{
+				void* ii = gInputGetInst();
+				if (ii) inConv = gInputIsConvOn(ii);
+			}
+			const bool isRealSpeech = inConv || (dur >= 2.6f) || (dur <= 0.0f && gDlgGetDuration == nullptr);
+			if (gLoggedDlgLines.fetch_add(1, std::memory_order_relaxed) < 25)
+			{
+				log::Info("DlgLine id=%u dur=%.2fs inConv=%d -> %s",
+					trackedId, dur, inConv ? 1 : 0, isRealSpeech ? "DUCK" : "IGNORE_SHORT_EFFORT");
+			}
+			if (isRealSpeech)
+			{
+				gLastDialogueLineId.store(trackedId, std::memory_order_release);
+				gLastDialogueDurSec.store(dur, std::memory_order_release);
+				gLastDialogueStartMs.store(NowMs(), std::memory_order_release);
+			}
 			return ret;
 		}
 	}
@@ -435,6 +463,8 @@ namespace cw
 		void* smPost = reinterpret_cast<void*>(GetProcAddress(hSnd, "?postSoundEvent@SoundManager@snd@@QEAAIPEBDH@Z"));
 		gDlgGetInst = reinterpret_cast<DlgGetInstFn>(GetProcAddress(hSnd, "?getInstance@DialogueManager@snd@@SAPEAV12@XZ"));
 		gDlgIsActive = reinterpret_cast<DlgIsActiveFn>(GetProcAddress(hSnd, "?isDialogueLineActive@DialogueManager@snd@@QEAA_NI@Z"));
+		gDlgGetDuration = reinterpret_cast<DlgGetFloatFn>(GetProcAddress(hSnd, "?getDuration@DialogueManager@snd@@QEAAMI@Z"));
+		gDlgGetElapsed = reinterpret_cast<DlgGetFloatFn>(GetProcAddress(hSnd, "?getElapsedTime@DialogueManager@snd@@QEAAMI@Z"));
 		void* dlgPlay = reinterpret_cast<void*>(GetProcAddress(hSnd, "?playDialogueLine@DialogueManager@snd@@QEAAII_KPEAVExternalSourceResource@2@H@Z"));
 
 		// Resolve 3D Wwise Spatial Query APIs (distance + wall occlusion)
@@ -480,9 +510,10 @@ namespace cw
 		gHooksInstalled.store(anyHook, std::memory_order_release);
 		mReady = (gMuteBgMusic != nullptr || anyHook);
 
-		log::Info("WwiseBridge v0.4.1 attached to %ls (PostID[%zu ids]=%d Spatial3D=%d ObsOcc=%d MaxRad=%d InputState=%d EerieFade=%dms)",
+		log::Info("WwiseBridge v0.4.2 attached to %ls (PostID[%zu ids]=%d Spatial3D=%d ObsOcc=%d MaxRad=%d DlgDur=%d InputState=%d EerieFade=%dms)",
 			sndName, gIdToName.size(), (gOrigPostEventId ? 1 : 0),
 			gHasSpatialQuery.load() ? 1 : 0, gQGetObsOcc ? 1 : 0, gQGetMaxRad ? 1 : 0,
+			(gDlgGetDuration && gDlgGetElapsed) ? 1 : 0,
 			(gInputGetInst && gInputIsMenuOn && gInputIsLoadingOn && gInputIsGameOn) ? 1 : 0,
 			kEerieFadeMs);
 		return mReady;
@@ -525,12 +556,26 @@ namespace cw
 	{
 		const uint32_t lineId = gLastDialogueLineId.load(std::memory_order_acquire);
 		if (lineId == 0) return false;
+		const uint64_t elapsedWallMs = NowMs() - gLastDialogueStartMs.load(std::memory_order_acquire);
+		const float dur = gLastDialogueDurSec.load(std::memory_order_acquire);
+		// Hard wall-clock cap prevents a stale/looping ID from sticking DUCKED: VOICE on forever!
+		const uint64_t maxMs = (dur >= 2.6f) ? static_cast<uint64_t>((dur + 0.35f) * 1000.0f) : 4500ull;
+		if (elapsedWallMs > maxMs) return false;
 		if (gDlgGetInst && gDlgIsActive)
 		{
 			void* inst = gDlgGetInst();
-			if (inst) return gDlgIsActive(inst, lineId);
+			if (inst)
+			{
+				if (!gDlgIsActive(inst, lineId)) return false;
+				if (gDlgGetElapsed && dur >= 2.6f)
+				{
+					const float el = gDlgGetElapsed(inst, lineId);
+					if (el > dur + 0.25f) return false;
+				}
+				return true;
+			}
 		}
-		return (NowMs() - gLastDialogueStartMs.load(std::memory_order_acquire)) < 4500ull;
+		return elapsedWallMs < maxMs;
 	}
 
 	YieldStatus WwiseBridge::PollYield(bool gamePaused)
@@ -550,7 +595,16 @@ namespace cw
 				inConversation = gInputIsConvOn && gInputIsConvOn(inst);
 			}
 		}
-		const bool dlg = IsDialogueActive() || inConversation;
+		const bool dlgActive = IsDialogueActive();
+		const bool dlg = dlgActive || inConversation;
+		const bool prevDlg = gLastDlgDuckActive.exchange(dlg, std::memory_order_relaxed);
+		if (dlg != prevDlg)
+		{
+			log::Info("DlgState %s (id=%u active=%d inConv=%d)",
+				dlg ? "ON" : "OFF",
+				gLastDialogueLineId.load(std::memory_order_acquire),
+				dlgActive ? 1 : 0, inConversation ? 1 : 0);
+		}
 		const bool spatialReady = gHasSpatialQuery.load(std::memory_order_acquire);
 		std::lock_guard<std::mutex> lk(gTrackMutex);
 		gTracker.SetDialogueActive(dlg, now);

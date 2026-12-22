@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.4.1 ready! In-game only: press H (or LB+D-Pad Left) for top-right Music Player; 3D prop auto-volume + occlusion EMA + CJK/Unicode + marquee active; Shift+H / [X] to stop.");
+		cw::log::Info("ControlWalkman v0.4.2 ready! In-game only: true AkTransform 3D distance + levitate-grunt filter + CJK/marquee + 400ms eerie fade active; Shift+H / [X] to stop.");
 		return 0;
 	}
 }
