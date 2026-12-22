@@ -33,6 +33,7 @@ namespace cw
 		bool enableHeadphoneAnim = false;// Phase 2 experimental flag (safe click fallback when 0)
 		bool muteAmbientGameMusic = true;// Calls AK::SoundEngine::MuteBackgroundMusic(true) only while custom audio active
 		bool suppressEerieAmbient = true;// Pauses eerie/horror ambient drones/chants/Hiss loops while custom music plays (resumes on stop/yield)
+		float maxOutputGain = 0.90f;     // 0.50..1.00 headroom cap (0.90 = 10% headroom for clean mixing with game SFX)
 		float overlayScale = 1.0f;       // 0.75..1.75
 		std::string lastPlaylist = "All";
 	};

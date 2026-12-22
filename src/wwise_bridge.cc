@@ -4,8 +4,10 @@
 #include "MinHook.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -17,6 +19,11 @@ namespace cw
 {
 	namespace
 	{
+		// Exact Wwise SDK layout (36 bytes): position at offset 0x00
+		struct AkVec3 { float x, y, z; };
+		struct AkTransform { AkVec3 position; AkVec3 orientationFront; AkVec3 orientationTop; };
+		constexpr int kAkSuccess = 1;
+
 		using MuteBgMusicFn = void(*)(bool);
 		using ExecActionOnPlayingIdFn = void(*)(int, uint32_t, int32_t, int);
 		using GetWwiseIdFn = uint32_t(*)(const char*);
@@ -28,6 +35,15 @@ namespace cw
 		using DlgGetInstFn = void*(*)();
 		using DlgIsActiveFn = bool(*)(void*, uint32_t);
 		using DlgPlayFn = uint32_t(*)(void*, uint32_t, uint64_t, void*, int);
+
+		// Wwise 3D spatial query exports (true Jesse-distance + wall-occlusion auto-volume!)
+		using QueryGetPosFn = int(*)(uint64_t, AkTransform*);
+		using QueryGetListenersFn = int(*)(uint64_t, uint64_t*, uint32_t*);
+		using QueryGetListenerPosFn = int(*)(uint64_t, AkTransform*);
+		using QueryGetMaxRadFn = float(*)(uint64_t);
+		using QueryGetObsOccFn = int(*)(uint64_t, uint64_t, float*, float*);
+		using SndGetActiveListenerFn = void*(*)();
+		using SndListenerPlayerPosFn = const AkVec3*(*)(void*);
 
 		// input_rmdwin10_f.dll / input_rmdwin7_f.dll exact in-game state queries
 		using InputGetInstFn = void*(*)();
@@ -45,11 +61,31 @@ namespace cw
 		DlgIsActiveFn gDlgIsActive = nullptr;
 		DlgPlayFn gOrigDlgPlay = nullptr;
 
+		QueryGetPosFn gQGetPos = nullptr;
+		QueryGetListenersFn gQGetListeners = nullptr;
+		QueryGetListenerPosFn gQGetListenerPos = nullptr;
+		QueryGetMaxRadFn gQGetMaxRad = nullptr;
+		QueryGetObsOccFn gQGetObsOcc = nullptr;
+		SndGetActiveListenerFn gGetActiveListener = nullptr;
+		SndListenerPlayerPosFn gGetListenerPlayerPos = nullptr;
+
 		InputGetInstFn gInputGetInst = nullptr;
 		InputBoolFn gInputIsMenuOn = nullptr;
 		InputBoolFn gInputIsLoadingOn = nullptr;
 		InputBoolFn gInputIsConvOn = nullptr;
 		InputBoolFn gInputIsGameOn = nullptr;
+
+		struct ActivePropEntry
+		{
+			uint64_t goId = 0;
+			uint32_t playingId = 0;
+			uint64_t startMs = 0;
+			uint64_t lastLogMs = 0;
+			bool paused = false;
+			bool is2DTrack = false;
+			const char* tag = "";
+			std::string name;
+		};
 
 		std::mutex gTrackMutex;
 		WwiseYieldTracker gTracker;
@@ -58,6 +94,8 @@ namespace cw
 		uint32_t gEeriePids[128]{};
 		size_t gEeriePidCount = 0;
 		bool gEeriePausedNow = false;
+		ActivePropEntry gProps[64]{};
+		size_t gPropCount = 0;
 
 		std::atomic<uint32_t> gLastDialogueLineId{ 0 };
 		std::atomic<uint64_t> gLastDialogueStartMs{ 0 };
@@ -66,13 +104,15 @@ namespace cw
 		std::atomic<bool> gLoggedFirstEventId{ false };
 		std::atomic<bool> gLoggedFirstDlg{ false };
 		std::atomic<bool> gLoggedFirstMusicTrack{ false };
+		std::atomic<bool> gHasSpatialQuery{ false };
 
 		uint64_t NowMs() { return GetTickCount64(); }
 
-		// Wwise AkActionOnEventType: Stop=0, Pause=1, Resume=2, Break=3, ReleaseEnvelope=4.
+		// Wwise AkActionOnEventType: Stop=0, Pause=1, Resume=2; AkCurveInterpolation_Linear=4.
 		constexpr int kAkActionPause = 1;
 		constexpr int kAkActionResume = 2;
-		constexpr int kAkCurveLinear = 4; // AkCurveInterpolation_Linear=4 in Wwise 2017+; 250 ms smooth fade.
+		constexpr int kAkCurveLinear = 4;
+		constexpr int kEerieFadeMs = 400; // Smooth gentle fade-down/back-up for eerie ambient loops
 
 		bool ShouldLogDiagnosticEvent(const char* name)
 		{
@@ -115,7 +155,7 @@ namespace cw
 				if (gEeriePidCount < 128) gEeriePids[gEeriePidCount++] = pid;
 				else gEeriePids[pid & 127u] = pid;
 				if (gEeriePausedNow && gExecActionOnPid)
-					gExecActionOnPid(kAkActionPause, pid, 250, kAkCurveLinear);
+					gExecActionOnPid(kAkActionPause, pid, kEerieFadeMs, kAkCurveLinear);
 			}
 			else if (cls == WwiseEventClass::EerieAmbientStop)
 			{
@@ -127,6 +167,157 @@ namespace cw
 			}
 		}
 
+		void TrackDiegeticPropLocked(const char* name, uint64_t goId, uint32_t pid, WwiseEventClass cls, uint64_t nowMs)
+		{
+			if (!name || !*name) return;
+			if (cls == WwiseEventClass::DiegeticStart || cls == WwiseEventClass::DiegeticResume)
+			{
+				// Match existing entry on same game object + event name
+				for (size_t i = 0; i < gPropCount; ++i)
+				{
+					if (gProps[i].goId == goId && gProps[i].name == name)
+					{
+						gProps[i].playingId = pid ? pid : gProps[i].playingId;
+						gProps[i].startMs = nowMs;
+						gProps[i].paused = false;
+						return;
+					}
+				}
+				const bool isGlobal2D = (goId == 0 || goId == ~0ULL);
+				ActivePropEntry entry{};
+				entry.goId = goId;
+				entry.playingId = pid;
+				entry.startMs = nowMs;
+				entry.is2DTrack = isGlobal2D;
+				entry.name = name;
+				if (gPropCount < 64) gProps[gPropCount++] = std::move(entry);
+				else gProps[nowMs & 63u] = std::move(entry);
+			}
+			else if (cls == WwiseEventClass::DiegeticStop)
+			{
+				for (size_t i = 0; i < gPropCount; )
+				{
+					if (gProps[i].goId == goId || (goId == 0 && gProps[i].name == name))
+						gProps[i] = gProps[--gPropCount];
+					else ++i;
+				}
+			}
+			else if (cls == WwiseEventClass::DiegeticPause)
+			{
+				for (size_t i = 0; i < gPropCount; ++i)
+					if (gProps[i].goId == goId) gProps[i].paused = true;
+			}
+		}
+
+		bool EvaluatePropsSpatialLocked(uint64_t nowMs, float& outMinScale, float& outClosestDist)
+		{
+			outMinScale = 1.0f;
+			outClosestDist = -1.0f;
+			if (gPropCount == 0) return false;
+
+			bool hasAudible = false;
+			for (size_t i = 0; i < gPropCount; )
+			{
+				// Expire stale props after 15 minutes without re-trigger
+				if (nowMs - gProps[i].startMs > 900000ull)
+				{
+					gProps[i] = gProps[--gPropCount];
+					continue;
+				}
+				auto& pr = gProps[i++];
+				if (pr.paused) continue;
+
+				if (pr.is2DTrack)
+				{
+					// Global non-positional vinyl/radio event -> duck directly
+					outMinScale = 0.0f;
+					outClosestDist = 0.0f;
+					hasAudible = true;
+					continue;
+				}
+
+				if (!gQGetPos) continue;
+				AkTransform emTx{};
+				if (gQGetPos(pr.goId, &emTx) != kAkSuccess) continue;
+
+				uint64_t listenerId = 0;
+				AkVec3 lPos{};
+				bool gotListener = false;
+				float occ = 0.0f;
+				if (gQGetListeners && gQGetListenerPos)
+				{
+					uint32_t lCount = 1;
+					if (gQGetListeners(pr.goId, &listenerId, &lCount) == kAkSuccess && lCount >= 1)
+					{
+						AkTransform lTx{};
+						if (gQGetListenerPos(listenerId, &lTx) == kAkSuccess)
+						{
+							lPos = lTx.position;
+							gotListener = true;
+						}
+						if (gQGetObsOcc)
+						{
+							float obs = 0.0f, o = 0.0f;
+							if (gQGetObsOcc(pr.goId, listenerId, &obs, &o) == kAkSuccess)
+								occ = std::clamp(std::max(o, obs * 0.6f), 0.0f, 1.0f);
+						}
+					}
+				}
+				if (!gotListener && gGetActiveListener && gGetListenerPlayerPos)
+				{
+					void* al = gGetActiveListener();
+					if (al)
+					{
+						const AkVec3* pp = gGetListenerPlayerPos(al);
+						if (pp) { lPos = *pp; gotListener = true; }
+					}
+				}
+				if (!gotListener) continue;
+
+				const float dx = emTx.position.x - lPos.x;
+				const float dy = emTx.position.y - lPos.y;
+				const float dz = emTx.position.z - lPos.z;
+				const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+				const float maxRad = gQGetMaxRad ? gQGetMaxRad(pr.goId) : 0.0f;
+				const float scale = ComputePropProximityScale(dist, occ, maxRad, 0.0f);
+
+				if (scale < 0.96f)
+				{
+					if (scale < outMinScale)
+					{
+						outMinScale = scale;
+						outClosestDist = dist;
+					}
+					hasAudible = true;
+				}
+				// Throttled live telemetry (every 4s while within 18m) to tune distances from real gameplay!
+				if (dist <= 18.0f && (pr.lastLogMs == 0 || (nowMs - pr.lastLogMs >= 4000ull)))
+				{
+					pr.lastLogMs = nowMs;
+					log::Info("PropDist '%s': dist=%.1fm occ=%.2f rad=%.1fm -> gain=%.2f",
+						pr.name.c_str(), dist, occ, maxRad, scale);
+				}
+			}
+			return hasAudible;
+		}
+
+		void ProcessEvent(const char* src, const char* name, uint64_t goId, uint32_t retPid)
+		{
+			if (!name || !*name) return;
+			const WwiseEventClass cls = ClassifyWwiseEvent(name);
+			if (cls == WwiseEventClass::OtherSfx && !ShouldLogDiagnosticEvent(name)) return;
+			const uint64_t now = NowMs();
+			std::lock_guard<std::mutex> lk(gTrackMutex);
+			LogUniqueEventLocked(src, name, cls);
+			if (cls != WwiseEventClass::OtherSfx)
+				gTracker.OnEvent(name, now);
+			if (cls == WwiseEventClass::DiegeticStart || cls == WwiseEventClass::DiegeticStop ||
+			    cls == WwiseEventClass::DiegeticPause || cls == WwiseEventClass::DiegeticResume)
+				TrackDiegeticPropLocked(name, goId, retPid, cls, now);
+			if (cls == WwiseEventClass::EerieAmbientStart || cls == WwiseEventClass::EerieAmbientStop)
+				TrackEeriePlayingIdLocked(retPid, cls);
+		}
+
 		uint32_t HookPostEventId(uint32_t eventId, uint64_t goId, uint32_t flags, void* cb, void* cookie, uint32_t cExt, void* ext, uint32_t playingId)
 		{
 			const uint32_t ret = gOrigPostEventId(eventId, goId, flags, cb, cookie, cExt, ext, playingId);
@@ -134,18 +325,7 @@ namespace cw
 				log::Info("WwiseBridge live proof: first PostEventID=0x%08X", eventId);
 			auto it = gIdToName.find(eventId);
 			if (it != gIdToName.end())
-			{
-				const char* name = it->second;
-				const WwiseEventClass cls = ClassifyWwiseEvent(name);
-				if (cls != WwiseEventClass::OtherSfx)
-				{
-					std::lock_guard<std::mutex> lk(gTrackMutex);
-					LogUniqueEventLocked("PostID", name, cls);
-					gTracker.OnEvent(name, NowMs());
-					if (cls == WwiseEventClass::EerieAmbientStart || cls == WwiseEventClass::EerieAmbientStop)
-						TrackEeriePlayingIdLocked(ret, cls);
-				}
-			}
+				ProcessEvent("PostID", it->second, goId, ret);
 			return ret;
 		}
 
@@ -154,18 +334,9 @@ namespace cw
 			const uint32_t ret = gOrigPostEventA(name, goId, flags, cb, cookie, cExt, ext, playingId);
 			if (name && *name)
 			{
-				const WwiseEventClass cls = ClassifyWwiseEvent(name);
 				if (!gLoggedFirstEvent.exchange(true, std::memory_order_relaxed))
-					log::Info("WwiseBridge live proof: first PostEventA='%s' (class=%d)", name, static_cast<int>(cls));
-				if (cls != WwiseEventClass::OtherSfx || ShouldLogDiagnosticEvent(name))
-				{
-					std::lock_guard<std::mutex> lk(gTrackMutex);
-					LogUniqueEventLocked("PostA", name, cls);
-					if (cls != WwiseEventClass::OtherSfx)
-						gTracker.OnEvent(name, NowMs());
-					if (cls == WwiseEventClass::EerieAmbientStart || cls == WwiseEventClass::EerieAmbientStop)
-						TrackEeriePlayingIdLocked(ret, cls);
-				}
+					log::Info("WwiseBridge live proof: first PostEventA='%s' (class=%d)", name, static_cast<int>(ClassifyWwiseEvent(name)));
+				ProcessEvent("PostA", name, goId, ret);
 			}
 			return ret;
 		}
@@ -177,19 +348,11 @@ namespace cw
 			{
 				if (!gLoggedFirstEvent.exchange(true, std::memory_order_relaxed))
 					log::Info("WwiseBridge live proof: first PostEventW captured");
-				const WwiseEventClass cls = ClassifyWwiseEventWide(name);
-				if (cls != WwiseEventClass::OtherSfx)
-				{
-					char ascii[160]{};
-					size_t i = 0;
-					for (; name[i] && i + 1 < sizeof(ascii); ++i)
-						ascii[i] = (name[i] < 128) ? static_cast<char>(name[i]) : '_';
-					std::lock_guard<std::mutex> lk(gTrackMutex);
-					LogUniqueEventLocked("PostW", ascii, cls);
-					gTracker.OnEvent(ascii, NowMs());
-					if (cls == WwiseEventClass::EerieAmbientStart || cls == WwiseEventClass::EerieAmbientStop)
-						TrackEeriePlayingIdLocked(ret, cls);
-				}
+				char ascii[160]{};
+				size_t i = 0;
+				for (; name[i] && i + 1 < sizeof(ascii); ++i)
+					ascii[i] = (name[i] < 128) ? static_cast<char>(name[i]) : '_';
+				ProcessEvent("PostW", ascii, goId, ret);
 			}
 			return ret;
 		}
@@ -198,13 +361,9 @@ namespace cw
 		{
 			if (name && *name)
 			{
-				const WwiseEventClass cls = ClassifyWwiseEvent(name);
 				if (!gLoggedFirstMusicTrack.exchange(true, std::memory_order_relaxed))
-					log::Info("WwiseBridge live proof: first updateMusicTracking='%s' (class=%d)", name, static_cast<int>(cls));
-				std::lock_guard<std::mutex> lk(gTrackMutex);
-				LogUniqueEventLocked("MusTrk", name, cls);
-				if (cls != WwiseEventClass::OtherSfx)
-					gTracker.OnEvent(name, NowMs());
+					log::Info("WwiseBridge live proof: first updateMusicTracking='%s' (class=%d)", name, static_cast<int>(ClassifyWwiseEvent(name)));
+				ProcessEvent("MusTrk", name, objId, 0);
 			}
 			gOrigUpdateMusicTrack(self, name, objId);
 		}
@@ -212,19 +371,7 @@ namespace cw
 		uint32_t HookSoundMgrPostA(void* self, const char* name, int priority)
 		{
 			const uint32_t ret = gOrigSoundMgrPostA(self, name, priority);
-			if (name && *name)
-			{
-				const WwiseEventClass cls = ClassifyWwiseEvent(name);
-				if (cls != WwiseEventClass::OtherSfx || ShouldLogDiagnosticEvent(name))
-				{
-					std::lock_guard<std::mutex> lk(gTrackMutex);
-					LogUniqueEventLocked("SndMgr", name, cls);
-					if (cls != WwiseEventClass::OtherSfx)
-						gTracker.OnEvent(name, NowMs());
-					if (cls == WwiseEventClass::EerieAmbientStart || cls == WwiseEventClass::EerieAmbientStop)
-						TrackEeriePlayingIdLocked(ret, cls);
-				}
-			}
+			if (name && *name) ProcessEvent("SndMgr", name, 0, ret);
 			return ret;
 		}
 
@@ -267,28 +414,27 @@ namespace cw
 			gInputIsGameOn = reinterpret_cast<InputBoolFn>(GetProcAddress(hInput, "?isGameOn@InputManager@input@@QEAA_NXZ"));
 		}
 
-		gMuteBgMusic = reinterpret_cast<MuteBgMusicFn>(
-			GetProcAddress(hSnd, "?MuteBackgroundMusic@SoundEngine@AK@@YAX_N@Z"));
-		gExecActionOnPid = reinterpret_cast<ExecActionOnPlayingIdFn>(
-			GetProcAddress(hSnd, "?ExecuteActionOnPlayingID@SoundEngine@AK@@YAXW4AkActionOnEventType@12@KJW4AkCurveInterpolation@@@Z"));
-		gGetWwiseId = reinterpret_cast<GetWwiseIdFn>(
-			GetProcAddress(hSnd, "?getWwiseIDFromString@snd@@YAIPEBD@Z"));
-		void* postId = reinterpret_cast<void*>(
-			GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKK_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
-		void* postA = reinterpret_cast<void*>(
-			GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEBD_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
-		void* postW = reinterpret_cast<void*>(
-			GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEB_W_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
-		void* updMus = reinterpret_cast<void*>(
-			GetProcAddress(hSnd, "?updateMusicTracking@SoundManager@snd@@AEAAXPEBD_K@Z"));
-		void* smPost = reinterpret_cast<void*>(
-			GetProcAddress(hSnd, "?postSoundEvent@SoundManager@snd@@QEAAIPEBDH@Z"));
-		gDlgGetInst = reinterpret_cast<DlgGetInstFn>(
-			GetProcAddress(hSnd, "?getInstance@DialogueManager@snd@@SAPEAV12@XZ"));
-		gDlgIsActive = reinterpret_cast<DlgIsActiveFn>(
-			GetProcAddress(hSnd, "?isDialogueLineActive@DialogueManager@snd@@QEAA_NI@Z"));
-		void* dlgPlay = reinterpret_cast<void*>(
-			GetProcAddress(hSnd, "?playDialogueLine@DialogueManager@snd@@QEAAII_KPEAVExternalSourceResource@2@H@Z"));
+		gMuteBgMusic = reinterpret_cast<MuteBgMusicFn>(GetProcAddress(hSnd, "?MuteBackgroundMusic@SoundEngine@AK@@YAX_N@Z"));
+		gExecActionOnPid = reinterpret_cast<ExecActionOnPlayingIdFn>(GetProcAddress(hSnd, "?ExecuteActionOnPlayingID@SoundEngine@AK@@YAXW4AkActionOnEventType@12@KJW4AkCurveInterpolation@@@Z"));
+		gGetWwiseId = reinterpret_cast<GetWwiseIdFn>(GetProcAddress(hSnd, "?getWwiseIDFromString@snd@@YAIPEBD@Z"));
+		void* postId = reinterpret_cast<void*>(GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKK_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
+		void* postA = reinterpret_cast<void*>(GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEBD_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
+		void* postW = reinterpret_cast<void*>(GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEB_W_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
+		void* updMus = reinterpret_cast<void*>(GetProcAddress(hSnd, "?updateMusicTracking@SoundManager@snd@@AEAAXPEBD_K@Z"));
+		void* smPost = reinterpret_cast<void*>(GetProcAddress(hSnd, "?postSoundEvent@SoundManager@snd@@QEAAIPEBDH@Z"));
+		gDlgGetInst = reinterpret_cast<DlgGetInstFn>(GetProcAddress(hSnd, "?getInstance@DialogueManager@snd@@SAPEAV12@XZ"));
+		gDlgIsActive = reinterpret_cast<DlgIsActiveFn>(GetProcAddress(hSnd, "?isDialogueLineActive@DialogueManager@snd@@QEAA_NI@Z"));
+		void* dlgPlay = reinterpret_cast<void*>(GetProcAddress(hSnd, "?playDialogueLine@DialogueManager@snd@@QEAAII_KPEAVExternalSourceResource@2@H@Z"));
+
+		// Resolve 3D Wwise Spatial Query APIs (distance + wall occlusion)
+		gQGetPos = reinterpret_cast<QueryGetPosFn>(GetProcAddress(hSnd, "?GetPosition@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEAVAkTransform@@@Z"));
+		gQGetListeners = reinterpret_cast<QueryGetListenersFn>(GetProcAddress(hSnd, "?GetListeners@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEA_KAEAK@Z"));
+		gQGetListenerPos = reinterpret_cast<QueryGetListenerPosFn>(GetProcAddress(hSnd, "?GetListenerPosition@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEAVAkTransform@@@Z"));
+		gQGetMaxRad = reinterpret_cast<QueryGetMaxRadFn>(GetProcAddress(hSnd, "?GetMaxRadius@Query@SoundEngine@AK@@YAM_K@Z"));
+		gQGetObsOcc = reinterpret_cast<QueryGetObsOccFn>(GetProcAddress(hSnd, "?GetObjectObstructionAndOcclusion@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_K0AEAM1@Z"));
+		gGetActiveListener = reinterpret_cast<SndGetActiveListenerFn>(GetProcAddress(hSnd, "?getActiveListener@Listener@snd@@SAPEAV12@XZ"));
+		gGetListenerPlayerPos = reinterpret_cast<SndListenerPlayerPosFn>(GetProcAddress(hSnd, "?getPlayerPosition@Listener@snd@@QEBAAEBV?$Vector3Template@M@m@@XZ"));
+		gHasSpatialQuery.store(gQGetPos != nullptr && ((gQGetListeners && gQGetListenerPos) || (gGetActiveListener && gGetListenerPlayerPos)), std::memory_order_release);
 
 		// Build O(1) numeric Wwise ID lookup map using Remedy's exact snd::getWwiseIDFromString().
 		gIdToName.clear();
@@ -323,10 +469,11 @@ namespace cw
 		gHooksInstalled.store(anyHook, std::memory_order_release);
 		mReady = (gMuteBgMusic != nullptr || anyHook);
 
-		log::Info("WwiseBridge v0.3.2 attached to %ls (MuteBg=%p ExecPid=%p PostID=%p[%zu ids] PostA=%p PostW=%p MusTrk=%p SndPost=%p DlgPlay=%p InputState=%d)",
-			sndName, reinterpret_cast<void*>(gMuteBgMusic), reinterpret_cast<void*>(gExecActionOnPid),
-			postId, gIdToName.size(), postA, postW, updMus, smPost, dlgPlay,
-			(gInputGetInst && gInputIsMenuOn && gInputIsLoadingOn && gInputIsGameOn) ? 1 : 0);
+		log::Info("WwiseBridge v0.4.0 attached to %ls (PostID[%zu ids]=%d Spatial3D=%d ObsOcc=%d MaxRad=%d InputState=%d EerieFade=%dms)",
+			sndName, gIdToName.size(), (gOrigPostEventId ? 1 : 0),
+			gHasSpatialQuery.load() ? 1 : 0, gQGetObsOcc ? 1 : 0, gQGetMaxRad ? 1 : 0,
+			(gInputGetInst && gInputIsMenuOn && gInputIsLoadingOn && gInputIsGameOn) ? 1 : 0,
+			kEerieFadeMs);
 		return mReady;
 	}
 
@@ -357,10 +504,10 @@ namespace cw
 		for (size_t i = 0; i < gEeriePidCount; ++i)
 		{
 			if (gEeriePids[i] != 0)
-				gExecActionOnPid(action, gEeriePids[i], 250, kAkCurveLinear);
+				gExecActionOnPid(action, gEeriePids[i], kEerieFadeMs, kAkCurveLinear);
 		}
 		if (gEeriePidCount > 0)
-			log::Info("Eerie ambient %s (%zu active loops)", suppress ? "PAUSED" : "RESUMED", gEeriePidCount);
+			log::Info("Eerie ambient %s (%zu active loops, %dms fade)", suppress ? "PAUSED" : "RESUMED", gEeriePidCount, kEerieFadeMs);
 	}
 
 	bool WwiseBridge::IsDialogueActive() const
@@ -393,8 +540,21 @@ namespace cw
 			}
 		}
 		const bool dlg = IsDialogueActive() || inConversation;
+		const bool spatialReady = gHasSpatialQuery.load(std::memory_order_acquire);
 		std::lock_guard<std::mutex> lk(gTrackMutex);
 		gTracker.SetDialogueActive(dlg, now);
-		return gTracker.Evaluate(now, gamePaused, inMenuOrLoading);
+		YieldStatus st = gTracker.Evaluate(now, gamePaused, inMenuOrLoading, !spatialReady);
+		if (!st.shouldYieldFull && !st.shouldDuck && spatialReady)
+		{
+			float proxScale = 1.0f, closestDist = -1.0f;
+			if (EvaluatePropsSpatialLocked(now, proxScale, closestDist))
+			{
+				st.shouldDuck = true;
+				st.proximityGain = proxScale;
+				st.nearestPropDist = closestDist;
+				st.reason = YieldReason::DiegeticRadioOrProjector;
+			}
+		}
+		return st;
 	}
 }

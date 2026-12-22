@@ -38,6 +38,7 @@ namespace cw
 		void SeekSeconds(double seconds);
 
 		void SetUserVolume(float linear01);
+		void SetMaxOutputGain(float cap01);
 		void SetDucking(bool duck, float duckScale01);
 		void PlayClickSfx(bool opening); // Synthesized Walkman cassette mechanical click (zero copyrighted audio)
 

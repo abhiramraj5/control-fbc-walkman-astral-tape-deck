@@ -191,21 +191,38 @@ namespace cw
 		mDialogueActive = false;
 	}
 
-	YieldStatus WwiseYieldTracker::Evaluate(uint64_t nowMs, bool gamePaused, bool inMenuOrLoading) const
+	float ComputePropProximityScale(float distMeters, float occlusion01, float maxRadiusMeters, float duckFloor01)
+	{
+		const float floorGain = std::clamp(duckFloor01, 0.0f, 1.0f);
+		if (distMeters < 0.0f) return 1.0f;
+		constexpr float kInnerDist = 3.0f;
+		const float outerDist = std::clamp((maxRadiusMeters > 4.0f) ? std::min(maxRadiusMeters * 0.75f, 14.0f) : 12.0f, 8.0f, 14.0f);
+		if (distMeters >= outerDist) return 1.0f;
+		float rawT = (distMeters <= kInnerDist) ? 0.0f : (distMeters - kInnerDist) / (outerDist - kInnerDist);
+		// Smoothstep fade (silky analog feel walking toward/away from speakers!)
+		const float smooth = rawT * rawT * (3.0f - 2.0f * rawT);
+		const float occ = std::clamp(occlusion01, 0.0f, 1.0f);
+		// Thick wall occlusion softens ducking back toward 1.0 (glass ~0.35 partially opens; concrete 1.0 keeps music full).
+		const float audibleWeight = std::clamp(1.0f - occ * 0.90f, 0.0f, 1.0f);
+		const float duckAmount = (1.0f - smooth) * audibleWeight;
+		return std::clamp(1.0f - duckAmount * (1.0f - floorGain), floorGain, 1.0f);
+	}
+
+	YieldStatus WwiseYieldTracker::Evaluate(uint64_t nowMs, bool gamePaused, bool inMenuOrLoading, bool allowGlobalDiegeticFallback) const
 	{
 		// Safety decay guards so a missed stop_* event across sector loads never freezes custom music permanently.
 		const bool menuLive = (mMenuActive > 0) && (nowMs - mLastMenuMs < 600000ull);
 		const bool protLive = (mProtectedActive > 0) && (nowMs - mLastProtectedMs < 480000ull);
-		const bool diegLive = (mDiegeticActive > 0) && (nowMs - mLastDiegeticMs < 240000ull);
+		const bool diegLive = allowGlobalDiegeticFallback && (mDiegeticActive > 0) && (nowMs - mLastDiegeticMs < 240000ull);
 		const bool dlgLive = mDialogueActive && (nowMs - mLastDialogueMs < 180000ull);
 
 		// In-game only: Main Menu, Options, Pause, and Loading screens hide HUD and yield cleanly.
-		if (inMenuOrLoading) return { true, true, true, YieldReason::MainMenuOrCinematic };
-		if (protLive) return { true, true, false, YieldReason::AshtrayMazeOrProtected };
-		if (menuLive) return { true, true, true, YieldReason::MainMenuOrCinematic };
-		if (dlgLive)  return { false, true, false, YieldReason::DialogueOrVoice };
-		if (diegLive) return { false, true, false, YieldReason::DiegeticRadioOrProjector };
-		if (gamePaused) return { false, true, false, YieldReason::PauseMenu };
-		return { false, false, false, YieldReason::None };
+		if (inMenuOrLoading) return { true, true, true, 0.0f, -1.0f, YieldReason::MainMenuOrCinematic };
+		if (protLive) return { true, true, false, 0.0f, -1.0f, YieldReason::AshtrayMazeOrProtected };
+		if (menuLive) return { true, true, true, 0.0f, -1.0f, YieldReason::MainMenuOrCinematic };
+		if (dlgLive)  return { false, true, false, 0.0f, -1.0f, YieldReason::DialogueOrVoice };
+		if (diegLive) return { false, true, false, 0.0f, -1.0f, YieldReason::DiegeticRadioOrProjector };
+		if (gamePaused) return { false, true, false, 0.0f, -1.0f, YieldReason::PauseMenu };
+		return { false, false, false, 1.0f, -1.0f, YieldReason::None };
 	}
 }

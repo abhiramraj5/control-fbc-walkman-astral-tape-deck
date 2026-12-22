@@ -79,6 +79,10 @@ namespace cw
 		double sc = std::wcstod(buf, nullptr);
 		c.overlayScale = static_cast<float>(std::clamp(sc <= 0.0 ? 1.0 : sc, 0.75, 1.75));
 
+		GetPrivateProfileStringW(L"Walkman", L"MaxOutputGain", L"0.90", buf, 128, iniPath.c_str());
+		double mg = std::wcstod(buf, nullptr);
+		c.maxOutputGain = static_cast<float>(std::clamp(mg <= 0.0 ? 0.90 : mg, 0.50, 1.00));
+
 		GetPrivateProfileStringW(L"Walkman", L"LastPlaylist", L"All", buf, 128, iniPath.c_str());
 		std::string lp = WideToUtf8(buf);
 		if (!lp.empty()) c.lastPlaylist = lp;
@@ -89,7 +93,7 @@ namespace cw
 	{
 		char buf[1024]{};
 		int n = std::snprintf(buf, sizeof(buf),
-			"; ControlWalkman v0.3.2 configuration (razzprime23, MIT License)\r\n"
+			"; ControlWalkman v0.4.0 configuration (razzprime23, MIT License)\r\n"
 			"; Drop your own .mp3/.flac/.wav/.ogg/.m4a songs into plugins\\ControlWalkman\\Music\\<Playlist>\\\r\n"
 			"[Walkman]\r\n"
 			"; Virtual-key hex codes (default 0x48 = H, 0x58 = X; F and F1-F12 are reserved/blocked)\r\n"
@@ -110,6 +114,7 @@ namespace cw
 			"EnableHeadphoneAnim=%d\r\n"
 			"MuteAmbientGameMusic=%d\r\n"
 			"SuppressEerieAmbient=%d\r\n"
+			"MaxOutputGain=%.2f\r\n"
 			"OverlayScale=%.2f\r\n"
 			"LastPlaylist=%s\r\n",
 			c.toggleKeyVk, c.stopKeyVk,
@@ -124,6 +129,7 @@ namespace cw
 			c.enableHeadphoneAnim ? 1 : 0,
 			c.muteAmbientGameMusic ? 1 : 0,
 			c.suppressEerieAmbient ? 1 : 0,
+			std::clamp(static_cast<double>(c.maxOutputGain), 0.50, 1.00),
 			std::clamp(static_cast<double>(c.overlayScale), 0.75, 1.75),
 			c.lastPlaylist.empty() ? "All" : c.lastPlaylist.c_str());
 		if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return false;

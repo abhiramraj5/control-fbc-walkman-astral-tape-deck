@@ -20,7 +20,11 @@ namespace cw
 		std::filesystem::create_directories(mDataDir, ec);
 		EnsureDefaultMusicFolders(mMusicRoot);
 		mCfg = LoadConfig(mIniPath);
-		if (mAudio) mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+		if (mAudio)
+		{
+			mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+			mAudio->SetMaxOutputGain(mCfg.maxOutputGain);
+		}
 
 		mLib = ScanMusicLibrary(mMusicRoot);
 		auto custom = LoadLikedAndPlaylists(mMusicRoot);
@@ -119,6 +123,7 @@ namespace cw
 			mYieldedFull = yield.shouldYieldFull;
 			mDucked = yield.shouldDuck;
 			mHiddenByMenu = yield.hideHud;
+			mNearestPropDist = yield.nearestPropDist;
 			mYieldReason = yield.reason;
 			// Never hijack pointer/clicks while on Main Menu, Options, Pause, or Loading screens!
 			if (yield.hideHud)
@@ -155,7 +160,10 @@ namespace cw
 				else if (yield.shouldDuck)
 				{
 					mAudio->SetGamePaused(false);
-					mAudio->SetDucking(true, mCfg.duckLevel);
+					const float targetScale = (yield.reason == YieldReason::DiegeticRadioOrProjector)
+						? std::clamp(std::max(mCfg.duckLevel, yield.proximityGain), 0.0f, 1.0f)
+						: mCfg.duckLevel;
+					mAudio->SetDucking(true, targetScale);
 				}
 				else
 				{
@@ -341,7 +349,11 @@ namespace cw
 		std::lock_guard<std::mutex> lk(mMutex);
 		mCfg.volume = std::clamp(mCfg.volume + deltaPct, 0, 100);
 		mConfigDirty = true;
-		if (mAudio) mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+		if (mAudio)
+		{
+			mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+			mAudio->SetMaxOutputGain(mCfg.maxOutputGain);
+		}
 		MarkInteractionLocked(nowMs);
 	}
 
@@ -425,7 +437,11 @@ namespace cw
 		std::lock_guard<std::mutex> lk(mMutex);
 		mCfg.volume = std::clamp(pct0to100, 0, 100);
 		mConfigDirty = true;
-		if (mAudio) mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+		if (mAudio)
+		{
+			mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
+			mAudio->SetMaxOutputGain(mCfg.maxOutputGain);
+		}
 		MarkInteractionLocked(nowMs);
 	}
 
@@ -449,6 +465,7 @@ namespace cw
 		s.yieldedFull = mYieldedFull;
 		s.ducked = mDucked;
 		s.hiddenByMenu = mHiddenByMenu;
+		s.nearestPropDist = mNearestPropDist;
 		s.yieldReason = mYieldReason;
 		if (mAudio) s.playback = mAudio->GetSnapshot();
 		s.hasTrack = s.playback.hasTrack;

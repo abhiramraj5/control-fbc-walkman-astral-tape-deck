@@ -49,7 +49,40 @@ namespace cw
 
 	std::string CleanDisplayTitle(const std::string& raw)
 	{
-		std::string s = raw;
+		// Normalize UTF-8 Fullwidth ASCII (U+FF01..U+FF5E, common in yt-dlp filenames) and ideographic space (U+3000)
+		std::string s;
+		s.reserve(raw.size());
+		for (size_t i = 0; i < raw.size(); )
+		{
+			const unsigned char c0 = static_cast<unsigned char>(raw[i]);
+			if (c0 == 0xEF && i + 2 < raw.size())
+			{
+				const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+				const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+				const uint32_t cp = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+				if (cp >= 0xFF01u && cp <= 0xFF5Eu)
+				{
+					s.push_back(static_cast<char>(cp - 0xFEE0u));
+					i += 3;
+					continue;
+				}
+			}
+			if (c0 == 0xE3 && i + 2 < raw.size() &&
+				static_cast<unsigned char>(raw[i + 1]) == 0x80 &&
+				static_cast<unsigned char>(raw[i + 2]) == 0x80)
+			{
+				s.push_back(' ');
+				i += 3;
+				continue;
+			}
+			if (c0 == 0xC2 && i + 1 < raw.size() && static_cast<unsigned char>(raw[i + 1]) == 0xA0)
+			{
+				s.push_back(' ');
+				i += 2;
+				continue;
+			}
+			s.push_back(raw[i++]);
+		}
 		for (char& c : s) if (c == '_') c = ' ';
 		// Remove [...] or (...) site/bitrate junk tags while preserving normal parentheses.
 		for (char openC : { '[', '(' })

@@ -42,9 +42,10 @@ namespace cw::hud
 		uintptr_t gSelfStart = 0;
 		uintptr_t gSelfEnd = 0;
 
-		// Persistent glyph range storage for ImGui Unicode fonts (Segoe UI + Nirmala UI)
+		// Persistent glyph range storage for ImGui Unicode fonts (Segoe UI + Nirmala UI + dynamic library CJK/Symbol fallback)
 		ImVector<ImWchar> gMainGlyphRanges;
 		ImVector<ImWchar> gIndicGlyphRanges;
+		ImVector<ImWchar> gCjkGlyphRanges;
 
 		// Input/camera/weapon-fire isolation hooks (active ONLY while pointerMode == true in-game)
 		using GetRawInputDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
@@ -111,8 +112,8 @@ namespace cw::hud
 				if (i + len > n) break;
 				if (chars + 1 > maxChars)
 				{
-					// Drop trailing 2 codepoints and append ".."
-					size_t cut = 0, kept = 0, target = (maxChars > 2) ? (maxChars - 2) : 0;
+					// Drop trailing 3 codepoints and append "..."
+					size_t cut = 0, kept = 0, target = (maxChars > 3) ? (maxChars - 3) : 0;
 					while (cut < n && kept < target)
 					{
 						const unsigned char b = static_cast<unsigned char>(s[cut]);
@@ -124,7 +125,7 @@ namespace cw::hud
 						cut += bl;
 						++kept;
 					}
-					return s.substr(0, cut) + "..";
+					return s.substr(0, cut) + "...";
 				}
 				i += len;
 				++chars;
@@ -225,7 +226,58 @@ namespace cw::hud
 				mcfg.PixelSnapH = false;
 				mergedIndic = (io.Fonts->AddFontFromFileTTF(nirmalaPath, 16.5f, &mcfg, gIndicGlyphRanges.Data) != nullptr);
 			}
-			log::Info("Loaded Unicode font: Segoe UI%s", mergedIndic ? " + Nirmala UI (Indic)" : "");
+			bool mergedCjk = false;
+			if (gCtrl)
+			{
+				// Build minimal glyph range strictly for CJK / bracket / symbol codepoints present in the scanned library!
+				const auto libSnap = gCtrl->GetSnapshot();
+				std::string allCjkUtf8;
+				bool needCjk = false;
+				for (const auto& tr : libSnap.tracks)
+				{
+					const std::string& t = tr.title;
+					for (size_t i = 0; i < t.size(); )
+					{
+						const unsigned char c0 = static_cast<unsigned char>(t[i]);
+						uint32_t cp = c0;
+						size_t len = 1;
+						if ((c0 & 0xE0) == 0xC0 && i + 1 < t.size()) { len = 2; cp = ((c0 & 0x1Fu) << 6) | (t[i + 1] & 0x3Fu); }
+						else if ((c0 & 0xF0) == 0xE0 && i + 2 < t.size()) { len = 3; cp = ((c0 & 0x0Fu) << 12) | ((t[i + 1] & 0x3Fu) << 6) | (t[i + 2] & 0x3Fu); }
+						else if ((c0 & 0xF8) == 0xF0 && i + 3 < t.size()) { len = 4; cp = ((c0 & 0x07u) << 18) | ((t[i + 1] & 0x3Fu) << 12) | ((t[i + 2] & 0x3Fu) << 6) | (t[i + 3] & 0x3Fu); }
+						if ((cp >= 0x2E80u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) || (cp >= 0xFF00u && cp <= 0xFFEFu))
+						{
+							allCjkUtf8.append(t, i, len);
+							needCjk = true;
+						}
+						i += len;
+					}
+				}
+				if (needCjk)
+				{
+					const char* cjkCandidates[] = { "YuGothR.ttc", "msyh.ttc", "msgothic.ttc", "malgun.ttf" };
+					for (const char* cf : cjkCandidates)
+					{
+						char cjkPath[MAX_PATH]{};
+						std::snprintf(cjkPath, sizeof(cjkPath), "%ls\\Fonts\\%s", winDir, cf);
+						if (GetFileAttributesA(cjkPath) != INVALID_FILE_ATTRIBUTES)
+						{
+							ImFontGlyphRangesBuilder cb;
+							cb.AddText(allCjkUtf8.c_str());
+							cb.BuildRanges(&gCjkGlyphRanges);
+							ImFontConfig ccfg;
+							ccfg.MergeMode = true;
+							ccfg.FontNo = 0;
+							ccfg.OversampleH = 1;
+							ccfg.OversampleV = 1;
+							mergedCjk = (io.Fonts->AddFontFromFileTTF(cjkPath, 16.0f, &ccfg, gCjkGlyphRanges.Data) != nullptr);
+							if (mergedCjk) break;
+						}
+					}
+				}
+			}
+			log::Info("Loaded Unicode font: Segoe UI%s%s",
+				mergedIndic ? " + Nirmala UI (Indic)" : "",
+				mergedCjk ? " + CJK (library-only)" : "");
 		}
 
 		void Dx12SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu)
@@ -522,14 +574,45 @@ namespace cw::hud
 			return changed;
 		}
 
-		const char* YieldLabel(const WalkmanSnapshot& snap)
+		void DrawMarqueeText(ImVec2 pos, float maxWidth, const char* text, double elapsed, bool shouldScroll, ImU32 color)
+		{
+			ImDrawList* dl = ImGui::GetWindowDrawList();
+			const ImVec2 sz = ImGui::CalcTextSize(text);
+			dl->PushClipRect(pos, ImVec2(pos.x + maxWidth, pos.y + sz.y + 4.0f), true);
+			float xOff = 0.0f;
+			if (shouldScroll && sz.x > maxWidth)
+			{
+				const float travel = sz.x - maxWidth + 10.0f;
+				const double speed = 34.0;
+				const double hold = 1.8;
+				const double moveT = static_cast<double>(travel) / speed;
+				const double cycle = hold + moveT + hold + moveT;
+				double ph = std::fmod(elapsed, cycle);
+				if (ph < hold) xOff = 0.0f;
+				else if (ph < hold + moveT) xOff = static_cast<float>((ph - hold) * speed);
+				else if (ph < hold + moveT + hold) xOff = travel;
+				else xOff = static_cast<float>(travel - (ph - (hold + moveT + hold)) * speed);
+			}
+			dl->AddText(ImVec2(pos.x - xOff, pos.y), color, text);
+			dl->PopClipRect();
+		}
+
+		const char* YieldLabel(const WalkmanSnapshot& snap, char* buf, size_t cap)
 		{
 			if (snap.yieldedFull)
 				return (snap.yieldReason == YieldReason::AshtrayMazeOrProtected) ? "YIELDED: MAZE" : "YIELDED";
 			if (snap.ducked)
 			{
 				if (snap.yieldReason == YieldReason::DialogueOrVoice) return "DUCKED: VOICE";
-				if (snap.yieldReason == YieldReason::DiegeticRadioOrProjector) return "DUCKED: RADIO";
+				if (snap.yieldReason == YieldReason::DiegeticRadioOrProjector)
+				{
+					if (snap.nearestPropDist >= 0.0f)
+					{
+						std::snprintf(buf, cap, "DUCKED %.0fm", snap.nearestPropDist);
+						return buf;
+					}
+					return "DUCKED: PROP";
+				}
 				if (snap.yieldReason == YieldReason::PauseMenu) return "PAUSED";
 			}
 			if (snap.pausedByUser) return "PAUSED";
@@ -580,7 +663,7 @@ namespace cw::hud
 
 			if (snap.uiMode == WalkmanUiMode::PlayingMinimized)
 			{
-				const float pw = 316.0f * s, ph = 54.0f * s;
+				const float pw = 340.0f * s, ph = 54.0f * s;
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_pill", nullptr, wf))
 				{
@@ -596,13 +679,14 @@ namespace cw::hud
 					DrawCassetteReels(dl, ImVec2(wp.x + 29 * s, wp.y + ph * 0.5f + 1.0f * s), s * 0.78f, snap.isPlaying, elapsed);
 					DrawEqBars(dl, ImVec2(wp.x + pw - 42 * s, wp.y + 18 * s), s, snap.playback.eqBars, snap.isPlaying);
 
-					ImGui::SetCursorPos(ImVec2(58 * s, 9 * s));
-					std::string title = snap.hasTrack ? TruncateUtf8(snap.playback.currentTrack.title, 25) : "No Track";
-					ImGui::TextUnformatted(title.c_str());
+					const std::string title = snap.hasTrack ? snap.playback.currentTrack.title : "No Track";
+					DrawMarqueeText(ImVec2(wp.x + 58 * s, wp.y + 9 * s), pw - 110 * s, title.c_str(),
+						elapsed, snap.isPlaying && !snap.ducked && !snap.yieldedFull, IM_COL32(240, 242, 248, 255));
 
+					char ybuf[32]{};
 					ImGui::SetCursorPos(ImVec2(58 * s, 29 * s));
 					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.30f, 0.30f, 1.0f));
-					ImGui::Text("%s  [H]", YieldLabel(snap));
+					ImGui::Text("%s  [H]", YieldLabel(snap, ybuf, sizeof(ybuf)));
 					ImGui::PopStyleColor();
 				}
 				ImGui::End();
@@ -629,6 +713,7 @@ namespace cw::hud
 					std::string title = snap.hasTrack ? TruncateUtf8(snap.playback.currentTrack.title, 22) : "Click to open Playlist";
 					ImGui::TextUnformatted(title.c_str());
 
+					char ybuf[32]{};
 					ImGui::SetCursorPos(ImVec2(64 * s, 31 * s));
 					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.30f, 0.30f, 1.0f));
 					if (snap.hasTrack)
@@ -636,11 +721,11 @@ namespace cw::hud
 						char tCur[16]{ "0:00" }, tTot[16]{ "0:00" };
 						FormatTime(snap.playback.positionSec, tCur, sizeof(tCur));
 						FormatTime(snap.playback.durationSec, tTot, sizeof(tTot));
-						ImGui::Text("%s  %s / %s", YieldLabel(snap), tCur, tTot);
+						ImGui::Text("%s  %s / %s", YieldLabel(snap, ybuf, sizeof(ybuf)), tCur, tTot);
 					}
 					else
 					{
-						ImGui::Text("%s  %zu songs", YieldLabel(snap), snap.tracks.size());
+						ImGui::Text("%s  %zu songs", YieldLabel(snap, ybuf, sizeof(ybuf)), snap.tracks.size());
 					}
 					ImGui::PopStyleColor();
 

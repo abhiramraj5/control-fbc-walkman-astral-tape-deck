@@ -97,9 +97,18 @@ int main()
 	for (const char* ev : cw::wwise_tbl::kEerieEvents)
 		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::EerieAmbientStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::EerieAmbientStop, std::string("Eerie table: ") + ev);
 
-	// 3. Title sanitizer tests
+	// 3. Title sanitizer tests (incl. Fullwidth ASCII normalization!)
 	CHECK(cw::CleanDisplayTitle("01 - Take_Control [320kbps]") == "Take Control", "Title clean");
 	CHECK(cw::CleanDisplayTitle("[iSongs.info] 03. Ambient Theme (Official)") == "Ambient Theme", "Junk bracket strip");
+	CHECK(cw::CleanDisplayTitle("\xEF\xBC\x82" "Track\xEF\xBC\x82\xEF\xBC\x81") == "\"Track\"!", "Fullwidth punctuation normalized to ASCII");
+
+	// 3b. 3D distance + wall-occlusion prop auto-volume math
+	CHECK(std::fabs(cw::ComputePropProximityScale(15.0f, 0.0f, 15.0f, 0.0f) - 1.0f) < 0.001f, "Far prop (15m) keeps custom music 100%");
+	CHECK(std::fabs(cw::ComputePropProximityScale(2.5f, 0.0f, 15.0f, 0.0f) - 0.0f) < 0.001f, "Right beside prop (2.5m) mutes to floor");
+	const float midGain = cw::ComputePropProximityScale(7.125f, 0.0f, 15.0f, 0.0f);
+	CHECK(midGain > 0.35f && midGain < 0.65f, "Mid-distance prop smoothly fades (~50%)");
+	const float wallGain = cw::ComputePropProximityScale(4.0f, 1.0f, 15.0f, 0.0f);
+	CHECK(wallGain >= 0.85f, "Thick wall occlusion keeps custom music loud");
 
 	// 4. Config validation (blocks F=0x46 & F1-F12)
 	const fs::path tmpRoot = fs::temp_directory_path() / L"cw_unit_test";
@@ -109,12 +118,12 @@ int main()
 	const fs::path ini = tmpRoot / L"ControlWalkman.ini";
 	{
 		std::ofstream o(ini);
-		o << "[Walkman]\nToggleKeyVk=0x46\nStopKeyVk=0x70\nVolume=199\nDuckLevel=0.9\nAutoMinimizeSec=0.2\n";
+		o << "[Walkman]\nToggleKeyVk=0x46\nStopKeyVk=0x70\nVolume=199\nDuckLevel=0.9\nAutoMinimizeSec=0.2\nMaxOutputGain=1.8\n";
 	}
 	auto cfg = cw::LoadConfig(ini.wstring());
 	CHECK(cfg.toggleKeyVk == 0x48, "Blocks F key -> defaults to H");
 	CHECK(cfg.stopKeyVk == 0x58, "Blocks F1 key -> defaults to X");
-	CHECK(cfg.volume == 100 && cfg.duckLevel <= 0.5f && cfg.autoMinimizeSec >= 1.0f, "Clamps INI extremes");
+	CHECK(cfg.volume == 100 && cfg.duckLevel <= 0.5f && cfg.autoMinimizeSec >= 1.0f && cfg.maxOutputGain <= 1.0f, "Clamps INI extremes");
 
 	// 5. Library scan + WAV decode head + state machine
 	const fs::path musicDir = tmpRoot / L"Music" / L"TestList";

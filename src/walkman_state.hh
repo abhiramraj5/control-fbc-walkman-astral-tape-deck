@@ -33,6 +33,7 @@ namespace cw
 		bool yieldedFull = false;
 		bool ducked = false;
 		bool hiddenByMenu = false;
+		float nearestPropDist = -1.0f;
 		YieldReason yieldReason = YieldReason::None;
 		WalkmanConfig config;
 		std::vector<std::string> playlists; // "All", "Liked", folders...
@@ -113,6 +114,7 @@ namespace cw
 		bool mYieldedFull = false;
 		bool mDucked = false;
 		bool mHiddenByMenu = false;
+		float mNearestPropDist = -1.0f;
 		YieldReason mYieldReason = YieldReason::None;
 		std::atomic<int> mUiMode{ 0 };
 		std::atomic<bool> mPointerMode{ false };

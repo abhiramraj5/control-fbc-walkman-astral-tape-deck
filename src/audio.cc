@@ -259,6 +259,7 @@ namespace cw
 		std::atomic<bool> streamActive{ false };
 
 		std::atomic<float> userVolume{ 0.58f };
+		std::atomic<float> maxOutputGain{ 0.90f };
 		std::atomic<bool> ducked{ false };
 		std::atomic<float> duckScale{ 0.0f };
 		float smoothedGain = 0.58f;
@@ -300,9 +301,11 @@ namespace cw
 
 					const float targetGain = isPaused ? 0.0f
 						: (self->userVolume.load(std::memory_order_relaxed) *
+						   self->maxOutputGain.load(std::memory_order_relaxed) *
 						   (self->ducked.load(std::memory_order_relaxed) ? self->duckScale.load(std::memory_order_relaxed) : 1.0f));
 					const float alpha = isPaused ? 0.00022f : 0.0012f;
-					const bool showEq = !isPaused && !self->ducked.load(std::memory_order_relaxed);
+					const float dScaleNow = self->ducked.load(std::memory_order_relaxed) ? self->duckScale.load(std::memory_order_relaxed) : 1.0f;
+					const bool showEq = !isPaused && dScaleNow > 0.08f;
 
 					float sumSq = 0.0f, lp1 = 0.0f, lp2 = 0.0f, hpAcc = 0.0f;
 					auto softLimit = [](float x) -> float {
@@ -540,6 +543,10 @@ namespace cw
 	{
 		const float c = std::clamp(linear01, 0.0f, 1.0f);
 		m->userVolume.store((c <= 0.001f) ? 0.0f : std::pow(c, 1.85f), std::memory_order_release);
+	}
+	void AudioEngine::SetMaxOutputGain(float cap01)
+	{
+		m->maxOutputGain.store(std::clamp(cap01, 0.50f, 1.00f), std::memory_order_release);
 	}
 	void AudioEngine::SetDucking(bool duck, float scale01) { m->duckScale.store(std::clamp(scale01, 0.0f, 1.0f)); m->ducked.store(duck); }
 	void AudioEngine::PlayClickSfx(bool opening) { m->clickOpening.store(opening, std::memory_order_relaxed); m->clickRemain.store(m->clickTotal, std::memory_order_release); }
