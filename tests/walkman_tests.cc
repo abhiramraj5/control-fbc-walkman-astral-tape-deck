@@ -1,0 +1,122 @@
+#include "audio.hh"
+#include "config.hh"
+#include "headphone_anim.hh"
+#include "library.hh"
+#include "log.hh"
+#include "walkman_state.hh"
+#include "wwise_classifier.hh"
+
+#include <Windows.h>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+static int gPassed = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { std::cerr << "FAIL: " << (msg) << "\n"; return 1; } ++gPassed; } while (0)
+
+static bool WriteTestWav(const fs::path& p)
+{
+	const uint32_t sr = 48000, ch = 2, bits = 16, frames = 4800;
+	const uint32_t dataSz = frames * ch * (bits / 8);
+	std::ofstream o(p, std::ios::binary);
+	if (!o) return false;
+	auto u32 = [&](uint32_t v) { o.write(reinterpret_cast<const char*>(&v), 4); };
+	auto u16 = [&](uint16_t v) { o.write(reinterpret_cast<const char*>(&v), 2); };
+	o.write("RIFF", 4); u32(36 + dataSz); o.write("WAVEfmt ", 8); u32(16);
+	u16(1); u16(static_cast<uint16_t>(ch)); u32(sr); u32(sr * ch * 2); u16(static_cast<uint16_t>(ch * 2)); u16(16);
+	o.write("data", 4); u32(dataSz);
+	for (uint32_t i = 0; i < frames; ++i)
+	{
+		int16_t s = static_cast<int16_t>(std::sin(6.283185 * 440.0 * i / sr) * 8000.0);
+		o.write(reinterpret_cast<const char*>(&s), 2);
+		o.write(reinterpret_cast<const char*>(&s), 2);
+	}
+	return true;
+}
+
+int main()
+{
+	// 1. Wwise classifier tests (verified real ep100/ep101 bank names!)
+	CHECK(cw::ClassifyWwiseEvent("play_mus_research_maze") == cw::WwiseEventClass::ProtectedStart, "Ashtray Maze start protected");
+	CHECK(cw::ClassifyWwiseEvent("stop_mus_research_maze") == cw::WwiseEventClass::ProtectedStop, "Ashtray Maze stop");
+	CHECK(cw::ClassifyWwiseEvent("mus_maze_speed_up") == cw::WwiseEventClass::ProtectedStart, "Maze speed up protected");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_diegetic_dlc02_takecontrol_001") == cw::WwiseEventClass::ProtectedStart, "Take Control SHUM protected");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_jallujuna") == cw::WwiseEventClass::ProtectedStart, "Jallujuna protected");
+	CHECK(cw::ClassifyWwiseEvent("play_menu_music_oldgods") == cw::WwiseEventClass::ProtectedStart, "Menu music protected");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_diegetic_potf_my_dark_disquiet") == cw::WwiseEventClass::DiegeticStart, "My Dark Disquiet diegetic");
+	CHECK(cw::ClassifyWwiseEvent("pause_mus_diegetic_potf_my_dark_disquiet") == cw::WwiseEventClass::DiegeticPause, "My Dark Disquiet pause");
+	CHECK(cw::ClassifyWwiseEvent("play_env_motel_radio_bossa_nova_licenced_001") == cw::WwiseEventClass::DiegeticStart, "Motel radio diegetic");
+	CHECK(cw::ClassifyWwiseEvent("stop_env_motel_radio_bossa_nova_LICENCED_002") == cw::WwiseEventClass::DiegeticStop, "Motel radio stop");
+	CHECK(cw::ClassifyWwiseEvent("play_env_gen_film_projector_loop_001") == cw::WwiseEventClass::DiegeticStart, "Projector loop diegetic");
+	CHECK(cw::ClassifyWwiseEvent("stop_env_gen_film_projector_loop_001") == cw::WwiseEventClass::DiegeticStop, "Projector stop");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_executive_01") == cw::WwiseEventClass::AmbientMusicStart, "Executive ambient");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_reseach_02") == cw::WwiseEventClass::AmbientMusicStart, "Research typo ambient");
+	CHECK(cw::ClassifyWwiseEvent("play_sfx_weapon_grip_fire") == cw::WwiseEventClass::OtherSfx, "Gun SFX untouched");
+
+	// 2. Yield tracker tests
+	cw::WwiseYieldTracker yt;
+	yt.OnEvent("play_mus_research_maze", 1000);
+	CHECK(yt.Evaluate(1500, false).shouldYieldFull && yt.Evaluate(1500, false).reason == cw::YieldReason::AshtrayMazeOrProtected, "Maze yields full");
+	yt.OnEvent("stop_mus_research_maze", 2000);
+	CHECK(!yt.Evaluate(2500, false).shouldYieldFull && !yt.Evaluate(2500, false).shouldDuck, "Maze exit resumes");
+	yt.OnEvent("play_env_motel_radio_tuned_001", 3000);
+	CHECK(!yt.Evaluate(3500, false).shouldYieldFull && yt.Evaluate(3500, false).shouldDuck, "Radio ducks");
+	yt.SetDialogueActive(true, 3600);
+	CHECK(yt.Evaluate(3700, false).reason == cw::YieldReason::DialogueOrVoice, "Dialogue overrides radio reason");
+	yt.SetDialogueActive(false, 4000);
+	yt.OnEvent("stop_env_motel_radio_tuned_001", 4100);
+	CHECK(!yt.Evaluate(4200, false).shouldDuck, "After radio+voice un-ducks");
+	yt.OnEvent("play_env_gen_film_projector_loop_001", 5000);
+	CHECK(!yt.Evaluate(300000, false).shouldDuck, "Safety decay un-sticks missed stop event");
+
+	// 3. Title sanitizer tests
+	CHECK(cw::CleanDisplayTitle("01 - Take_Control [320kbps]") == "Take Control", "Title clean");
+	CHECK(cw::CleanDisplayTitle("[iSongs.info] 03. Ambient Theme (Official)") == "Ambient Theme", "Junk bracket strip");
+
+	// 4. Config validation (blocks F=0x46 & F1-F12)
+	const fs::path tmpRoot = fs::temp_directory_path() / L"cw_unit_test";
+	std::error_code ec;
+	fs::remove_all(tmpRoot, ec);
+	fs::create_directories(tmpRoot, ec);
+	const fs::path ini = tmpRoot / L"ControlWalkman.ini";
+	{
+		std::ofstream o(ini);
+		o << "[Walkman]\nToggleKeyVk=0x46\nStopKeyVk=0x70\nVolume=199\nDuckLevel=0.9\nAutoMinimizeSec=0.2\n";
+	}
+	auto cfg = cw::LoadConfig(ini.wstring());
+	CHECK(cfg.toggleKeyVk == 0x48, "Blocks F key -> defaults to H");
+	CHECK(cfg.stopKeyVk == 0x58, "Blocks F1 key -> defaults to X");
+	CHECK(cfg.volume == 100 && cfg.duckLevel <= 0.5f && cfg.autoMinimizeSec >= 1.0f, "Clamps INI extremes");
+
+	// 5. Library scan + WAV decode head + state machine
+	const fs::path musicDir = tmpRoot / L"Music" / L"TestList";
+	fs::create_directories(musicDir, ec);
+	const fs::path wav = musicDir / L"01 - Test_Signal.wav";
+	CHECK(WriteTestWav(wav), "Write synthetic test WAV");
+	auto scan = cw::ScanMusicLibrary((tmpRoot / L"Music").wstring());
+	CHECK(scan.tracks.size() == 1 && scan.tracks[0].title == "Test Signal", "Library scans synthetic WAV");
+	CHECK(cw::AudioEngine::TestDecodeFileHead(scan.tracks[0], 512), "miniaudio/dr_wav decode head succeeds");
+
+	cw::HeadphoneAnimBridge anim;
+	cw::WalkmanController ctrl;
+	ctrl.Init(tmpRoot.wstring(), nullptr, &anim);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "Starts Off");
+	ctrl.OnToggleHotkey(100);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen, "H opens Picker");
+	ctrl.OnStopAndClose();
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "X closes back to Off");
+	CHECK(WriteTestWav(musicDir / L"02 - Second_Signal.wav"), "Write second WAV for live rescan");
+	ctrl.RescanLibrary();
+	CHECK(ctrl.GetSnapshot().tracks.size() == 2, "RescanLibrary picks up newly dropped songs live");
+
+	fs::remove_all(tmpRoot, ec);
+	std::cout << "[ALL " << gPassed << " CONTROLWALKMAN UNIT TESTS PASSED]\n";
+	return 0;
+}

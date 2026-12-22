@@ -1,0 +1,38 @@
+TITLE (already typed in your screenshot — both work cleanly):
+1 click to fix CONTROL Ultimate edition
+
+(Optional sharper alternative title):
+1-Click Fix Pack for Control Ultimate Edition (DX12 Stutter, RTX 50-Series/RT Crashes, Blurry Textures & Black Screens)
+
+--- COPY EVERYTHING BELOW INTO THE STEAM DISCUSSION BODY BOX ---
+
+Hey everyone — seeing a lot of threads today about [b]DX12 crashes/stutters, RTX 5070 Ti / 50-series Ray Tracing freezes, odd FPS behavior, blurry fast-travel textures, and black screens[/b] in [i]Control Ultimate Edition[/i] (especially after the March 2025 v1.30 / Build 0.0.518.2177 update), so I wanted to share a free, open-source, reversible 1-click toolkit I built and tested ([b]MIT License[/b], zero game `.exe` edits, [b]100% Steam Achievements safe[/b]).
+
+[b]GitHub & Latest Release (v2.0.0):[/b]
+https://github.com/abhiramraj5/control_mod_fixes_everything
+Direct download: https://github.com/abhiramraj5/control_mod_fixes_everything/releases/latest
+
+[h1]Quick Fixes for the Most Common Threads Right Now[/h1]
+[list]
+[*][b]DX12 Stutter ("FIX DX12" / "STUTTER"):[/b] Windows [b]Control Flow Guard (CFG)[/b] stalls Northlight's rapid indirect DX12 calls. Disable CFG [i]only[/i] for [code]Control_DX12.exe[/code] and [code]Control_DX11.exe[/code] via Exploit Protection (Script #3 automates this safely without weakening OS-wide CFG), and install on an NVMe/SSD rather than HDD.
+[*][b]RTX 5070 Ti / 5080 / 5090 & Ray Tracing Crashes:[/b] RT Reflections & RT Transparent Reflections trigger hard freezes/resets on several newer driver/GPU combinations. Turn RT off (or try Opaque Reflections only), test [b]Steam Overlay OFF[/b], check [b]HAGS[/b] / [b]ReBAR[/b] (note: Intel Arc [i]needs[/i] ReBAR ON), or force [code]-dx11[/code] for zero-RT stability.
+[*][b]"Does Ultimate Edition have the ray tracing / HDR fixes?"[/b] Yes — Remedy's March 2025 [b]v1.30[/b] update officially added native HDR, 10-bit SDR, the Ultra RT preset, native 21:9/48:9 ultrawide + FOV slider, and updated DLSS/DLAA. You do [b]not[/b] need old pre-2025 HDR/RT patches or legacy [code]xinput1_4.dll[/code] plugins (which often crash v1.30+).
+[*][b]"Odd FPS behavior" / Physics Jitter:[/b] Stock [code]m_eVSync: 1[/code] steps FPS down sharply (144 → 72 → 48 → 36). Set in-game V-Sync OFF, driver V-Sync ON, and use [b]one[/b] FPS cap cleanly matched to your monitor Hz ([code]60 FPS[/code] on 60/120/240 Hz, [code]72 FPS[/code] on fixed 144 Hz, or cap <=90 FPS on high-end cards with >1000 Hz mice to avoid Northlight physics quirks).
+[*][b]Blurry / Muddy Textures After Fast Travel:[/b] In DX12, if free VRAM briefly dips below 64 MB, Northlight collapses its texture pool to ~100 MB permanently until you flip Texture Resolution. The pack includes an optional, open-source zero-ReShade [b]ControlTexturePoolGuard v1.2.1[/b] ([code]iphlpapi.dll[/code], full C++ source in [code]src/[/code]) that locks a VRAM-scaled floor (1024/1536/2048/3072 MB).
+[*][b]Black Screens (2 Different Types!):[/b]
+  • [b]Full black screen, no HUD (audio still plays / Event 1b8):[/b] Borderless mode + match HDR flag to Windows HDR state + optional Windows MPO fix ([code]OverlayTestMode=5[/code]).
+  • [b]3D world pitch-black, HUD & white outlines still visible:[/b] Northlight volumetric fog NaN bug — press [b]ESC → Options → Display → toggle Volumetric Lighting[/b] to flush it instantly without restarting.
+[*][b]Intel Hybrid CPUs & AMD X3D Safe:[/b] Uses [b]only your original Steam shortcut[/b] (zero duplicate shortcuts or extra EXEs) with [code]cmd /c start "" /b /wait /affinity <HEX> %command% -dx12[/code] strictly on [b]GenuineIntel[/b] hybrid P+E CPUs — AMD Ryzen gets plain [code]-dx12[/code] / [code]-dx11[/code], and Script #3 keeps [b]Xbox Game Bar ON[/b] on dual-CCD X3D CPUs (7900X3D/7950X3D/9900X3D/9950X3D) so 3D V-Cache core parking works!
+[/list]
+
+[h1]How to Use It (1 Minute, 100% Reversible)[/h1]
+[list=1]
+[*]Download [code]Control_Universal_Fix_Pack_v2.0.0.zip[/code] from the GitHub Releases link above and extract anywhere outside Program Files.
+[*]Close [i]Control[/i], double-click [code]1-Click Apply Control Fixes.bat[/code] → [b][1][/b] → pick your preset (auto-detects VRAM, RAM, HDR, monitor Hz, and P/E cores).
+[*]Optionally run [code]3-Apply Windows Stability Tweaks (Admin).bat[/code] for per-EXE CFG Off + [Y/N] MPO Fix, 10s TDR Guard, GameDVR Off, Defender/CFA Guard, and Nahimic/ASUS Sonic Studio pause.
+[*]Undo everything anytime via [code]2-Restore Original Settings.bat[/code] (saves permanent original backups).
+[/list]
+
+[i]Heads-up on antivirus transparency:[/i] The optional [code]iphlpapi.dll[/code] proxy for DX12 blurry textures is an unsigned DLL, so some AV scanners may briefly flag it — full C++ source and build scripts are included on GitHub, and you can skip it completely (or play DX11) if you prefer.
+
+If you hit any crash/freeze on a specific GPU/CPU, drop your specs + DX11/DX12 + error type here or open a GitHub Issue so I can keep improving the pack for everyone! — [b]razzprime23[/b]

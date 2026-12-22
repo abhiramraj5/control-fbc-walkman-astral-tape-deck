@@ -1,0 +1,71 @@
+================================================================================
+CONTROLWALKMAN v0.1.0 - ARCHITECTURE, ROOT CAUSES & TECHNICAL DESIGN NOTES
+================================================================================
+Author: razzprime23 (MIT License)
+Target: Control & Control Ultimate Edition (Update v1.30+ / Build 0.0.518.2177)
+
+1. Why Direct .bnk / .wem Packfile Replacement Is NOT Used:
+   - Control packs Wwise audio inside multi-GB .rmdp archives (ep100/ep101).
+   - Repacking .wem stems breaks Steam file integrity, permanently overwrites
+     the Ashtray Maze ("Take Control"), cannot browse playlists, cannot pause
+     or skip live, and cannot dynamically duck around radios/records/voices.
+
+2. How ControlWalkman Plays Music Only (Leaving SFX 100% Untouched):
+   - Decodes user tracks (.mp3/.flac/.wav/.ogg/.m4a) off-thread via miniaudio +
+     dr_libs + stb_vorbis + Media Foundation directly to WASAPI (48 kHz stereo).
+   - Calls snd_rmdwin10_f.dll's exported AK::SoundEngine::MuteBackgroundMusic()
+     ONLY while custom music is actively playing (never muting SFX/combat/voices).
+   - Zero copyrighted audio bundled; users add their own songs under
+     plugins\ControlWalkman\Music\<YourPlaylist>\.
+
+3. How Ashtray Maze, SHUM 2, Radios, Records, Projectors & Voices Are Protected:
+   - Hooks AK::SoundEngine::PostEvent (ANSI + wide) in snd_rmdwin10_f.dll in
+     read-only observer mode (passes every game event untouched).
+   - PROTECTED (always yields custom music & unmutes Wwise immediately):
+       play_mus_research_maze, mus_maze_speed_up/reset, play_env_m09_maze_open,
+       play_mus_diegetic_dlc02_takecontrol_001, play_mus_jallujuna,
+       play_menu_music_*, and key story cinematic music events.
+   - DIEGETIC / VOICE (auto-mutes or soft-ducks custom music smoothly):
+       All 13 play_mus_diegetic_* vinyl/room tracks, motel/world radios,
+       film projectors, arcade idle loops, plus snd::DialogueManager active
+       lines (Hotline calls, audio logs, NPC speech, inner monologues).
+   - Safety decay timers ensure a missed stop_* event across sector loads
+     never leaves custom music permanently muted.
+
+4. Why Dear ImGui (DX12 + DX11) Instead of CoherentGT DOM Injection:
+   - Coherent::UIGT::View::ExecuteScript is not exported by name in
+     coherentgtcore.dll, and off-thread JS injection risks CoherentGTCore.dll
+     0xc0000005 crashes.
+   - Using per-backbuffer fence-guarded DX12 (ExecuteCommandLists + Present +
+     ResizeBuffers) and DX11 (Present + ResizeBuffers) renders a zero-shader
+     FBC Brutalist right-middle cassette card (~0.1-0.2 ms/frame) safely.
+
+5. Single-Proxy Compatibility (Zero Conflict With ControlTexturePoolGuard):
+   - rl_rmdwin10_f.dll imports iphlpapi.dll (used by ControlTexturePoolGuard).
+   - navigation_rmdwin10_f.dll imports winmm.dll (used by Better Playback
+     Controls). ControlTexturePoolGuard v1.2.0 hosts an opt-in
+     LoadWalkmanPlugin=0 (default OFF) worker-thread loader so players never
+     need a second proxy DLL.
+
+6. Safe Exit Guard & Phase 2 Headphone Animation Status:
+   - DLL_PROCESS_DETACH with lpvReserved != nullptr triggers
+     AudioEngine::PrepareProcessTermination() so Steam never hangs on
+     "Still Running" at game exit.
+   - Exact Walkman assets verified in ep100-000-generic.bin:
+       * andro_m09_use_walkman_stand.binanimclip (Headphones ON)
+       * andro_m09_take_off_walkman_stand.binanimclip (Headphones OFF)
+       * ahti_headset.binfbx (3D headset prop)
+   - Phase 1 (v0.1.0) logs puppet/coregame export addresses safely and plays
+     a synthesized mechanical Walkman click SFX without risking unverified
+     struct offsets or T-pose/freeze bugs in combat or levitation.
+   - v0.2.0 Upgrades:
+       * Fixes invisible pointer cursor (io.MouseDrawCursor = pointerMode).
+       * Verifies DX12 command queue belongs to the swapchain's ID3D12Device.
+       * Adds global Shift+H quick-stop (no X hijack in gameplay) + [U] live
+         song rescan + HDR10/scRGB swapchain format logging.
+       * Adds Stage 2A strictly read-only getMixer() probe (EnableHeadphoneAnim=1)
+         capturing live (AnimationSystemComponent*, puppet::Mixer*) pointers
+         before Stage 2B writes any animation memory.
+       * Hardened build (-fvisibility=hidden -s -Wl,--build-id=none
+         -ffile-prefix-map) + SHA256SUMS.txt.
+================================================================================

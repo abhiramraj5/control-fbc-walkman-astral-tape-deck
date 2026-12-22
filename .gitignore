@@ -1,0 +1,9 @@
+build/
+*.log
+*.bak
+*.o
+*.asi
+*.exe
+*.zip
+*.rar
+SHA256SUMS.txt

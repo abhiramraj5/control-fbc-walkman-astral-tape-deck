@@ -1,0 +1,753 @@
+#include "hud_overlay.hh"
+#include "log.hh"
+#include "MinHook.h"
+
+#include "imgui.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_dx12.h"
+#include "imgui_impl_win32.h"
+
+#include <Windows.h>
+#include <Xinput.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace cw::hud
+{
+	namespace
+	{
+		WalkmanController* gCtrl = nullptr;
+		WwiseBridge* gWwise = nullptr;
+		bool gIsDx11 = false;
+		HWND gGameHwnd = nullptr;
+		WNDPROC gOrigWndProc = nullptr;
+		std::atomic<bool> gReady{ false };
+		std::atomic<bool> gTerminating{ false };
+		bool gImGuiInit = false;
+		bool gLastMutedSent = false;
+		bool gPrevCombo = false;
+		double gStartTimeSec = 0.0;
+
+		// Input/camera lock hooks (used ONLY while pointerMode == true)
+		using GetRawInputDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+		using SetCursorPosFn = BOOL(WINAPI*)(int, int);
+		GetRawInputDataFn gOrigRawInput = nullptr;
+		SetCursorPosFn gOrigSetCursorPos = nullptr;
+
+		// DXGI / D3D hooks
+		using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+		using ResizeBuffersFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+		using ExecuteCmdListsFn = void(WINAPI*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+		PresentFn gOrigPresent = nullptr;
+		ResizeBuffersFn gOrigResize = nullptr;
+		ExecuteCmdListsFn gOrigExecCmdLists = nullptr;
+
+		// DX11 state
+		ID3D11Device* gD11Dev = nullptr;
+		ID3D11DeviceContext* gD11Ctx = nullptr;
+		ID3D11RenderTargetView* gD11Rtv = nullptr;
+
+		// DX12 state
+		struct Dx12FrameCtx
+		{
+			ID3D12CommandAllocator* alloc = nullptr;
+			ID3D12Resource* rt = nullptr;
+			D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+			UINT64 fenceVal = 0;
+		};
+		ID3D12Device* gD12Dev = nullptr;
+		ID3D12CommandQueue* gD12Queue = nullptr;
+		ID3D12DescriptorHeap* gD12RtvHeap = nullptr;
+		ID3D12DescriptorHeap* gD12SrvHeap = nullptr;
+		ID3D12GraphicsCommandList* gD12CmdList = nullptr;
+		ID3D12Fence* gD12Fence = nullptr;
+		HANDLE gD12FenceEvent = nullptr;
+		UINT64 gD12FenceValue = 0;
+		bool gD12SrvUsed = false;
+		std::vector<Dx12FrameCtx> gD12Frames;
+		bool gD12BackendInit = false;
+		bool gD12FormatLogged = false;
+
+		double NowSec()
+		{
+			LARGE_INTEGER freq{}, ctr{};
+			QueryPerformanceFrequency(&freq);
+			QueryPerformanceCounter(&ctr);
+			return static_cast<double>(ctr.QuadPart) / static_cast<double>(freq.QuadPart);
+		}
+
+		void Dx12SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu)
+		{
+			(void)gD12SrvUsed;
+			gD12SrvUsed = true;
+			*outCpu = info->SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
+			*outGpu = info->SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
+		}
+		void Dx12SrvFree(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) { gD12SrvUsed = false; }
+
+		void Dx12WaitIdle()
+		{
+			if (!gD12Queue || !gD12Fence || !gD12FenceEvent) return;
+			const UINT64 val = ++gD12FenceValue;
+			if (SUCCEEDED(gD12Queue->Signal(gD12Fence, val)) && gD12Fence->GetCompletedValue() < val)
+			{
+				gD12Fence->SetEventOnCompletion(val, gD12FenceEvent);
+				WaitForSingleObject(gD12FenceEvent, 2000);
+			}
+		}
+
+		void Dx12ReleaseRenderTargets()
+		{
+			Dx12WaitIdle();
+			for (auto& f : gD12Frames)
+			{
+				if (f.rt) { f.rt->Release(); f.rt = nullptr; }
+				if (f.alloc) { f.alloc->Release(); f.alloc = nullptr; }
+			}
+			gD12Frames.clear();
+		}
+
+		bool Dx12EnsureFrameTargets(IDXGISwapChain* sc)
+		{
+			if (!gD12Dev || !gD12Queue) return false;
+			if (!gD12Frames.empty()) return true;
+
+			DXGI_SWAP_CHAIN_DESC desc{};
+			if (FAILED(sc->GetDesc(&desc))) return false;
+			const UINT count = std::max<UINT>(1, desc.BufferCount);
+
+			if (!gD12RtvHeap)
+			{
+				D3D12_DESCRIPTOR_HEAP_DESC hd{};
+				hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+				hd.NumDescriptors = count;
+				hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+				if (FAILED(gD12Dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&gD12RtvHeap)))) return false;
+			}
+			if (!gD12SrvHeap)
+			{
+				D3D12_DESCRIPTOR_HEAP_DESC hd{};
+				hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+				hd.NumDescriptors = 4;
+				hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+				if (FAILED(gD12Dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&gD12SrvHeap)))) return false;
+			}
+			if (!gD12Fence)
+			{
+				if (FAILED(gD12Dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gD12Fence)))) return false;
+				gD12FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			}
+
+			const SIZE_T rtvInc = gD12Dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+			D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = gD12RtvHeap->GetCPUDescriptorHandleForHeapStart();
+			gD12Frames.resize(count);
+			for (UINT i = 0; i < count; ++i)
+			{
+				if (FAILED(gD12Dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gD12Frames[i].alloc))))
+					return false;
+				if (FAILED(sc->GetBuffer(i, IID_PPV_ARGS(&gD12Frames[i].rt))))
+					return false;
+				gD12Frames[i].rtv = rtvHandle;
+				gD12Dev->CreateRenderTargetView(gD12Frames[i].rt, nullptr, rtvHandle);
+				rtvHandle.ptr += rtvInc;
+			}
+			if (!gD12CmdList)
+			{
+				if (FAILED(gD12Dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gD12Frames[0].alloc, nullptr, IID_PPV_ARGS(&gD12CmdList))))
+					return false;
+				gD12CmdList->Close();
+			}
+			if (!gD12BackendInit)
+			{
+				if (!gD12FormatLogged)
+				{
+					gD12FormatLogged = true;
+					const bool isHdrFmt = (desc.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+					                       desc.BufferDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+					log::Info("DX12 swapchain format=%u buffers=%u (%s)",
+						static_cast<unsigned>(desc.BufferDesc.Format), count,
+						isHdrFmt ? "HDR10/scRGB" : "SDR/UNORM");
+				}
+				ImGui_ImplDX12_InitInfo init{};
+				init.Device = gD12Dev;
+				init.CommandQueue = gD12Queue;
+				init.NumFramesInFlight = static_cast<int>(count);
+				init.RTVFormat = desc.BufferDesc.Format;
+				init.DSVFormat = DXGI_FORMAT_UNKNOWN;
+				init.SrvDescriptorHeap = gD12SrvHeap;
+				init.SrvDescriptorAllocFn = Dx12SrvAlloc;
+				init.SrvDescriptorFreeFn = Dx12SrvFree;
+				if (!ImGui_ImplDX12_Init(&init)) return false;
+				gD12BackendInit = true;
+			}
+			return true;
+		}
+
+		void D11ReleaseRtv()
+		{
+			if (gD11Rtv) { gD11Rtv->Release(); gD11Rtv = nullptr; }
+		}
+
+		bool D11EnsureRtv(IDXGISwapChain* sc)
+		{
+			if (gD11Rtv) return true;
+			ID3D11Texture2D* back = nullptr;
+			if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return false;
+			HRESULT hr = gD11Dev->CreateRenderTargetView(back, nullptr, &gD11Rtv);
+			back->Release();
+			return SUCCEEDED(hr);
+		}
+
+		UINT WINAPI HookGetRawInputData(HRAWINPUT hRaw, UINT cmd, LPVOID pData, PUINT pcbSize, UINT cbHeader)
+		{
+			UINT res = gOrigRawInput(hRaw, cmd, pData, pcbSize, cbHeader);
+			if (gCtrl && gCtrl->IsPointerMode() && cmd == RID_INPUT && pData && res > 0 && res != static_cast<UINT>(-1))
+			{
+				auto* ri = reinterpret_cast<RAWINPUT*>(pData);
+				if (ri->header.dwType == RIM_TYPEMOUSE)
+				{
+					ri->data.mouse.lLastX = 0;
+					ri->data.mouse.lLastY = 0;
+					ri->data.mouse.usButtonFlags = 0;
+				}
+			}
+			return res;
+		}
+
+		BOOL WINAPI HookSetCursorPos(int x, int y)
+		{
+			if (gCtrl && gCtrl->IsPointerMode()) return TRUE;
+			return gOrigSetCursorPos(x, y);
+		}
+
+		LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+		{
+			if (gCtrl && gImGuiInit)
+			{
+				const auto snap = gCtrl->GetSnapshot();
+				const bool pickerOpen = (snap.uiMode == WalkmanUiMode::PickerOpen);
+				if (snap.pointerMode)
+					ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+
+				if (msg == WM_KEYDOWN && !(lp & (1 << 30)))
+				{
+					const uint64_t now = GetTickCount64();
+					const int vk = static_cast<int>(wp);
+					if (vk == snap.config.toggleKeyVk)
+					{
+						if (GetKeyState(VK_SHIFT) & 0x8000) gCtrl->OnStopAndClose();
+						else gCtrl->OnToggleHotkey(now);
+						return 0;
+					}
+					if (pickerOpen)
+					{
+						if (vk == snap.config.stopKeyVk) { gCtrl->OnStopAndClose(); return 0; }
+						if (vk == 'U') { gCtrl->RescanLibrary(); return 0; }
+						if (vk == VK_UP) { gCtrl->MoveSelection(-1); return 0; }
+						if (vk == VK_DOWN) { gCtrl->MoveSelection(+1); return 0; }
+						if (vk == VK_LEFT) { gCtrl->SeekDelta(-5.0, now); return 0; }
+						if (vk == VK_RIGHT) { gCtrl->SeekDelta(+5.0, now); return 0; }
+						if (vk == VK_RETURN) { gCtrl->PlaySelected(now); return 0; }
+						if (vk == VK_SPACE) { gCtrl->TogglePlayPause(now); return 0; }
+						if (vk == VK_TAB) { gCtrl->CyclePlaylist(+1); return 0; }
+						if (vk == 'L') { gCtrl->ToggleLikeSelected(now); return 0; }
+						if (vk == 'S') { gCtrl->ToggleShuffle(now); return 0; }
+						if (vk == 'R') { gCtrl->CycleRepeat(now); return 0; }
+						if (vk == 'M') { gCtrl->SetPointerMode(!snap.pointerMode); return 0; }
+						if (vk == 'N' || vk == VK_NEXT) { gCtrl->NextTrack(false, now); return 0; }
+						if (vk == 'P' || vk == VK_PRIOR) { gCtrl->PrevTrack(now); return 0; }
+						if (vk == VK_OEM_PLUS || vk == VK_ADD) { gCtrl->AdjustVolume(+5, now); return 0; }
+						if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) { gCtrl->AdjustVolume(-5, now); return 0; }
+						if (vk == VK_BACK) { gCtrl->OnToggleMinimize(now); return 0; }
+					}
+				}
+				if (pickerOpen && (msg == WM_KEYUP || msg == WM_CHAR))
+				{
+					const int vk = static_cast<int>(wp);
+					if (vk == snap.config.toggleKeyVk || vk == snap.config.stopKeyVk ||
+						vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+						vk == VK_RETURN || vk == VK_SPACE || vk == VK_TAB)
+						return 0;
+				}
+			}
+			return CallWindowProcW(gOrigWndProc, hwnd, msg, wp, lp);
+		}
+
+		void PollGamepadCombo()
+		{
+			if (!gCtrl) return;
+			const auto snap = gCtrl->GetSnapshot();
+			if (!snap.config.gamepadCombo) return;
+			XINPUT_STATE st{};
+			if (XInputGetState(0, &st) == ERROR_SUCCESS)
+			{
+				const bool combo = (st.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
+				                   (st.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT);
+				if (combo && !gPrevCombo) gCtrl->OnToggleHotkey(GetTickCount64());
+				gPrevCombo = combo;
+			}
+		}
+
+		void DrawCassetteReels(ImDrawList* dl, ImVec2 center, float s, bool spinning, double elapsed)
+		{
+			const float w = 44.0f * s, h = 26.0f * s;
+			const ImVec2 tl(center.x - w * 0.5f, center.y - h * 0.5f);
+			const ImVec2 br(center.x + w * 0.5f, center.y + h * 0.5f);
+			dl->AddRectFilled(tl, br, IM_COL32(18, 20, 24, 255), 3.0f * s);
+			dl->AddRect(tl, br, IM_COL32(214, 40, 40, 210), 3.0f * s, 0, 1.2f);
+			const float r = 6.2f * s;
+			const float angle = spinning ? static_cast<float>(elapsed * 3.8) : 0.0f;
+			for (int k = 0; k < 2; ++k)
+			{
+				const ImVec2 c(center.x + (k == 0 ? -11.0f : 11.0f) * s, center.y - 1.0f * s);
+				dl->AddCircleFilled(c, r, IM_COL32(36, 38, 44, 255), 16);
+				dl->AddCircle(c, r, IM_COL32(220, 224, 232, 180), 16, 1.0f);
+				for (int sp = 0; sp < 3; ++sp)
+				{
+					const float a = angle + sp * 2.094395f;
+					dl->AddLine(c, ImVec2(c.x + std::cos(a) * (r * 0.72f), c.y + std::sin(a) * (r * 0.72f)),
+						IM_COL32(236, 238, 242, 230), 1.3f);
+				}
+			}
+			dl->AddRectFilled(ImVec2(tl.x + 8 * s, br.y - 4 * s), ImVec2(br.x - 8 * s, br.y - 1.5f * s), IM_COL32(214, 40, 40, 180));
+		}
+
+		void DrawEqBars(ImDrawList* dl, ImVec2 origin, float s, const std::array<float, 5>& bars, bool active)
+		{
+			for (int i = 0; i < 5; ++i)
+			{
+				const float lvl = active ? std::clamp(bars[i], 0.08f, 1.0f) : 0.08f;
+				const float bh = (18.0f * lvl) * s;
+				const float x = origin.x + i * 5.0f * s;
+				dl->AddRectFilled(ImVec2(x, origin.y + 18.0f * s - bh), ImVec2(x + 3.0f * s, origin.y + 18.0f * s),
+					active ? IM_COL32(214, 40, 40, 240) : IM_COL32(120, 126, 136, 140), 1.0f);
+			}
+		}
+
+		const char* YieldLabel(const WalkmanSnapshot& snap)
+		{
+			if (snap.yieldedFull)
+				return (snap.yieldReason == YieldReason::AshtrayMazeOrProtected) ? "YIELDED: MAZE/GAME" : "YIELDED: MENU";
+			if (snap.ducked)
+			{
+				if (snap.yieldReason == YieldReason::DialogueOrVoice) return "DUCKED: VOICE";
+				if (snap.yieldReason == YieldReason::DiegeticRadioOrProjector) return "DUCKED: RADIO/PROJ";
+				if (snap.yieldReason == YieldReason::PauseMenu) return "PAUSED";
+			}
+			if (snap.pausedByUser) return "PAUSED";
+			if (snap.isPlaying) return "PLAYING";
+			return "READY";
+		}
+
+		void RenderHudUi()
+		{
+			if (!gCtrl) return;
+			const auto snap = gCtrl->GetSnapshot();
+			if (snap.uiMode == WalkmanUiMode::Off) return;
+
+			ImGuiIO& io = ImGui::GetIO();
+			io.MouseDrawCursor = snap.pointerMode; // Make cursor clearly visible when [M] pointer mode is active!
+			const float s = std::clamp(snap.config.overlayScale, 0.75f, 1.75f) * std::clamp(io.DisplaySize.y / 1080.0f, 0.72f, 2.0f);
+			const double elapsed = NowSec() - gStartTimeSec;
+
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.043f, 0.047f, 0.055f, 0.91f));
+			ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.28f, 0.30f, 0.34f, 0.90f));
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.12f, 0.14f, 0.95f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.16f, 0.16f, 0.85f));
+			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.93f, 0.94f, 0.96f, 1.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f * s);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.1f);
+
+			// Right-middle anchor (never overlaps bottom-left health or top-left objective)
+			ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 22.0f * s, io.DisplaySize.y * 0.50f), ImGuiCond_Always, ImVec2(1.0f, 0.5f));
+			const ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
+				(snap.pointerMode ? 0 : ImGuiWindowFlags_NoInputs);
+
+			if (snap.uiMode == WalkmanUiMode::PlayingMinimized)
+			{
+				const float pw = 270.0f * s, ph = 54.0f * s;
+				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
+				if (ImGui::Begin("##cw_pill", nullptr, wf))
+				{
+					ImDrawList* dl = ImGui::GetWindowDrawList();
+					const ImVec2 wp = ImGui::GetWindowPos();
+					DrawCassetteReels(dl, ImVec2(wp.x + 30 * s, wp.y + ph * 0.5f), s * 0.82f, snap.isPlaying, elapsed);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 62 * s, wp.y + 18 * s), s, snap.playback.eqBars, snap.isPlaying);
+
+					ImGui::SetCursorPos(ImVec2(58 * s, 9 * s));
+					std::string title = snap.hasTrack ? snap.playback.currentTrack.title : "No Track";
+					if (title.size() > 22) title = title.substr(0, 21) + "..";
+					ImGui::TextUnformatted(title.c_str());
+
+					ImGui::SetCursorPos(ImVec2(58 * s, 28 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.16f, 0.16f, 1.0f));
+					ImGui::Text("%s  [H]", YieldLabel(snap));
+					ImGui::PopStyleColor();
+
+					ImGui::SetCursorPos(ImVec2(pw - 26 * s, 14 * s));
+					if (ImGui::Button("X##cw_px", ImVec2(20 * s, 24 * s))) gCtrl->OnStopAndClose();
+				}
+				ImGui::End();
+			}
+			else
+			{
+				const float pw = 330.0f * s, ph = 385.0f * s;
+				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
+				if (ImGui::Begin("##cw_picker", nullptr, wf))
+				{
+					ImDrawList* dl = ImGui::GetWindowDrawList();
+					const ImVec2 wp = ImGui::GetWindowPos();
+					// Top FBC crimson accent strip
+					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.0f * s), IM_COL32(214, 40, 40, 255));
+					DrawCassetteReels(dl, ImVec2(wp.x + 34 * s, wp.y + 34 * s), s, snap.isPlaying, elapsed);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 74 * s, wp.y + 24 * s), s, snap.playback.eqBars, snap.isPlaying);
+
+					ImGui::SetCursorPos(ImVec2(66 * s, 12 * s));
+					ImGui::TextUnformatted("FBC WALKMAN v0.2 | AUDIO");
+					ImGui::SetCursorPos(ImVec2(66 * s, 30 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.16f, 0.16f, 1.0f));
+					ImGui::Text("%s  VOL %d%%", YieldLabel(snap), snap.config.volume);
+					ImGui::PopStyleColor();
+
+					ImGui::SetCursorPos(ImVec2(pw - 32 * s, 12 * s));
+					if (ImGui::Button("X##cw_close", ImVec2(22 * s, 22 * s))) gCtrl->OnStopAndClose();
+
+					ImGui::SetCursorPosY(58 * s);
+					ImGui::Separator();
+					ImGui::Text("Playlist [Tab]: %s  (%zu tracks)", snap.activePlaylist.c_str(), snap.activeIndices.size());
+					ImGui::Separator();
+
+					ImGui::BeginChild("##cw_list", ImVec2(0, 205 * s), false);
+					if (snap.activeIndices.empty())
+					{
+						ImGui::TextWrapped("No songs found.\nDrop .mp3/.flac/.wav/.ogg/.m4a into:\nplugins\\ControlWalkman\\Music\\My_Playlist\\");
+					}
+					else
+					{
+						for (size_t row = 0; row < snap.activeIndices.size(); ++row)
+						{
+							const size_t gi = snap.activeIndices[row];
+							const auto& tr = snap.tracks[gi];
+							const bool isSel = (row == snap.selectedRow);
+							const bool isCur = (gi == snap.currentGlobalIdx);
+							const bool isLiked = (snap.likedRelPaths.count(tr.relPathUtf8) > 0);
+							std::string label = std::string(isCur ? "> " : "  ") + (isLiked ? "* " : "") + tr.title;
+							if (label.size() > 36) label = label.substr(0, 35) + "..";
+							if (isSel) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.84f, 0.16f, 0.16f, 0.55f));
+							if (ImGui::Selectable(label.c_str(), isSel))
+							{
+								gCtrl->PlayGlobalTrack(gi, GetTickCount64());
+							}
+							if (isSel) { ImGui::PopStyleColor(); ImGui::SetScrollHereY(0.5f); }
+						}
+					}
+					ImGui::EndChild();
+
+					ImGui::Separator();
+					if (snap.hasTrack && snap.playback.durationSec > 0.0)
+					{
+						const float frac = static_cast<float>(std::clamp(snap.playback.positionSec / snap.playback.durationSec, 0.0, 1.0));
+						ImGui::ProgressBar(frac, ImVec2(-1, 5 * s), "");
+					}
+					else ImGui::Dummy(ImVec2(0, 5 * s));
+
+					ImGui::Text("Shuf[S]:%s  Rep[R]:%s  Ptr[M]:%s",
+						snap.config.shuffle ? "ON" : "OFF",
+						snap.config.repeat == RepeatMode::All ? "ALL" : (snap.config.repeat == RepeatMode::One ? "1" : "OFF"),
+						snap.pointerMode ? "ON" : "OFF");
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.71f, 0.75f, 1.0f));
+					ImGui::TextUnformatted("Up/Dn Enter | Spc Pause | U Rescan");
+					ImGui::TextUnformatted("Tab List | L Like | H Min | Shft+H/X Off");
+					ImGui::PopStyleColor();
+				}
+				ImGui::End();
+			}
+
+			ImGui::PopStyleVar(2);
+			ImGui::PopStyleColor(5);
+		}
+
+		void TickFrameLogic()
+		{
+			if (!gCtrl || gTerminating.load(std::memory_order_acquire)) return;
+			PollGamepadCombo();
+			const bool minimized = (gGameHwnd && IsIconic(gGameHwnd));
+			YieldStatus y{};
+			if (gWwise) y = gWwise->PollYield(minimized);
+			else if (minimized) { y.shouldDuck = true; y.reason = YieldReason::PauseMenu; }
+
+			bool wantMute = false;
+			gCtrl->Tick(GetTickCount64(), y, wantMute);
+			if (gWwise && wantMute != gLastMutedSent)
+			{
+				gWwise->SetGameMusicMuted(wantMute);
+				gLastMutedSent = wantMute;
+			}
+		}
+
+		void EnsureImGuiWin32(HWND hwnd)
+		{
+			if (gImGuiInit || !hwnd) return;
+			gGameHwnd = hwnd;
+			IMGUI_CHECKVERSION();
+			ImGui::CreateContext();
+			ImGuiIO& io = ImGui::GetIO();
+			io.IniFilename = nullptr;
+			io.LogFilename = nullptr;
+			ImGui::StyleColorsDark();
+			ImGui_ImplWin32_Init(hwnd);
+			gOrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(HookWndProc)));
+			gImGuiInit = true;
+			log::Info("ImGui Win32 initialized on HWND=%p", static_cast<void*>(hwnd));
+		}
+
+		void WINAPI HookExecuteCommandLists(ID3D12CommandQueue* queue, UINT num, ID3D12CommandList* const* lists)
+		{
+			if (!gD12Queue && queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+			{
+				bool match = true;
+				if (gD12Dev)
+				{
+					ID3D12Device* qDev = nullptr;
+					if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev)
+					{
+						match = (qDev == gD12Dev);
+						qDev->Release();
+					}
+					else match = false;
+				}
+				if (match)
+				{
+					gD12Queue = queue;
+					log::Info("Captured DX12 direct command queue=%p (device-verified)", static_cast<void*>(queue));
+				}
+			}
+			gOrigExecCmdLists(queue, num, lists);
+		}
+
+		HRESULT WINAPI HookResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
+		{
+			if (gIsDx11) D11ReleaseRtv();
+			else Dx12ReleaseRenderTargets();
+			return gOrigResize(sc, count, w, h, fmt, flags);
+		}
+
+		HRESULT WINAPI HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
+		{
+			if (!gTerminating.load(std::memory_order_acquire) && sc)
+			{
+				TickFrameLogic();
+				const bool visible = (gCtrl && gCtrl->GetUiMode() != WalkmanUiMode::Off);
+				if (visible)
+				{
+					DXGI_SWAP_CHAIN_DESC sd{};
+					if (SUCCEEDED(sc->GetDesc(&sd)) && sd.OutputWindow)
+					{
+						EnsureImGuiWin32(sd.OutputWindow);
+						if (gIsDx11)
+						{
+							if (!gD11Dev && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&gD11Dev))))
+							{
+								gD11Dev->GetImmediateContext(&gD11Ctx);
+								ImGui_ImplDX11_Init(gD11Dev, gD11Ctx);
+							}
+							if (gD11Dev && gD11Ctx && D11EnsureRtv(sc))
+							{
+								ImGui_ImplDX11_NewFrame();
+								ImGui_ImplWin32_NewFrame();
+								ImGui::NewFrame();
+								RenderHudUi();
+								ImGui::Render();
+								gD11Ctx->OMSetRenderTargets(1, &gD11Rtv, nullptr);
+								ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+							}
+						}
+						else
+						{
+							if (!gD12Dev) sc->GetDevice(IID_PPV_ARGS(&gD12Dev));
+							if (gD12Dev && gD12Queue && Dx12EnsureFrameTargets(sc))
+							{
+								IDXGISwapChain3* sc3 = nullptr;
+								if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3)
+								{
+									const UINT idx = sc3->GetCurrentBackBufferIndex();
+									sc3->Release();
+									if (idx < gD12Frames.size())
+									{
+										auto& fr = gD12Frames[idx];
+										ImGui_ImplDX12_NewFrame();
+										ImGui_ImplWin32_NewFrame();
+										ImGui::NewFrame();
+										RenderHudUi();
+										ImGui::Render();
+
+										// Per-backbuffer fence guard prevents resetting a command allocator still in flight on the GPU.
+										if (gD12Fence && gD12FenceEvent && fr.fenceVal > 0 && gD12Fence->GetCompletedValue() < fr.fenceVal)
+										{
+											gD12Fence->SetEventOnCompletion(fr.fenceVal, gD12FenceEvent);
+											WaitForSingleObject(gD12FenceEvent, 200);
+										}
+										fr.alloc->Reset();
+										gD12CmdList->Reset(fr.alloc, nullptr);
+										D3D12_RESOURCE_BARRIER b{};
+										b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+										b.Transition.pResource = fr.rt;
+										b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+										b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+										b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+										gD12CmdList->ResourceBarrier(1, &b);
+										gD12CmdList->OMSetRenderTargets(1, &fr.rtv, FALSE, nullptr);
+										gD12CmdList->SetDescriptorHeaps(1, &gD12SrvHeap);
+										ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), gD12CmdList);
+										b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+										b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+										gD12CmdList->ResourceBarrier(1, &b);
+										gD12CmdList->Close();
+										ID3D12CommandList* cmdLists[] = { gD12CmdList };
+										gOrigExecCmdLists(gD12Queue, 1, cmdLists);
+										if (gD12Fence)
+										{
+											fr.fenceVal = ++gD12FenceValue;
+											gD12Queue->Signal(gD12Fence, fr.fenceVal);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			return gOrigPresent(sc, sync, flags);
+		}
+
+		bool HookDx11Vtables()
+		{
+			WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, DefWindowProcW, 0, 0, GetModuleHandleW(nullptr), nullptr, nullptr, nullptr, nullptr, L"CW_TMP_D11", nullptr };
+			RegisterClassExW(&wc);
+			HWND hw = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+			DXGI_SWAP_CHAIN_DESC sd{};
+			sd.BufferCount = 1; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.OutputWindow = hw;
+			sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+			IDXGISwapChain* sc = nullptr; ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+			D3D_FEATURE_LEVEL fl{};
+			HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
+			bool ok = false;
+			if (SUCCEEDED(hr) && sc)
+			{
+				void** vt = *reinterpret_cast<void***>(sc);
+				ok = (MH_CreateHook(vt[8], reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&gOrigPresent)) == MH_OK) &&
+				     (MH_CreateHook(vt[13], reinterpret_cast<void*>(&HookResizeBuffers), reinterpret_cast<void**>(&gOrigResize)) == MH_OK);
+				if (ok) { MH_EnableHook(vt[8]); MH_EnableHook(vt[13]); }
+				sc->Release(); ctx->Release(); dev->Release();
+			}
+			DestroyWindow(hw); UnregisterClassW(wc.lpszClassName, wc.hInstance);
+			return ok;
+		}
+
+		bool HookDx12Vtables()
+		{
+			WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, DefWindowProcW, 0, 0, GetModuleHandleW(nullptr), nullptr, nullptr, nullptr, nullptr, L"CW_TMP_D12", nullptr };
+			RegisterClassExW(&wc);
+			HWND hw = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+			IDXGIFactory4* fac = nullptr; ID3D12Device* dev = nullptr; ID3D12CommandQueue* q = nullptr; IDXGISwapChain1* sc1 = nullptr;
+			bool ok = false;
+			if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) &&
+				SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))))
+			{
+				D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+				if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))))
+				{
+					DXGI_SWAP_CHAIN_DESC1 sd{};
+					sd.Width = 64; sd.Height = 64; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+					sd.BufferCount = 2; sd.SampleDesc.Count = 1;
+					sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+					if (SUCCEEDED(fac->CreateSwapChainForHwnd(q, hw, &sd, nullptr, nullptr, &sc1)))
+					{
+						void** qvt = *reinterpret_cast<void***>(q);
+						void** svt = *reinterpret_cast<void***>(sc1);
+						ok = (MH_CreateHook(qvt[10], reinterpret_cast<void*>(&HookExecuteCommandLists), reinterpret_cast<void**>(&gOrigExecCmdLists)) == MH_OK) &&
+						     (MH_CreateHook(svt[8], reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&gOrigPresent)) == MH_OK) &&
+						     (MH_CreateHook(svt[13], reinterpret_cast<void*>(&HookResizeBuffers), reinterpret_cast<void**>(&gOrigResize)) == MH_OK);
+						if (ok) { MH_EnableHook(qvt[10]); MH_EnableHook(svt[8]); MH_EnableHook(svt[13]); }
+						sc1->Release();
+					}
+					q->Release();
+				}
+				dev->Release();
+			}
+			if (fac) fac->Release();
+			DestroyWindow(hw); UnregisterClassW(wc.lpszClassName, wc.hInstance);
+			return ok;
+		}
+	}
+
+	bool Init(bool isDx11, WalkmanController* ctrl, WwiseBridge* wwise)
+	{
+		gIsDx11 = isDx11;
+		gCtrl = ctrl;
+		gWwise = wwise;
+		gStartTimeSec = NowSec();
+
+		// Hook RawInput / SetCursorPos for optional pointer mode camera lock
+		HMODULE u32 = GetModuleHandleW(L"user32.dll");
+		if (u32)
+		{
+			void* rawFn = reinterpret_cast<void*>(GetProcAddress(u32, "GetRawInputData"));
+			void* curFn = reinterpret_cast<void*>(GetProcAddress(u32, "SetCursorPos"));
+			if (rawFn && MH_CreateHook(rawFn, reinterpret_cast<void*>(&HookGetRawInputData), reinterpret_cast<void**>(&gOrigRawInput)) == MH_OK)
+				MH_EnableHook(rawFn);
+			if (curFn && MH_CreateHook(curFn, reinterpret_cast<void*>(&HookSetCursorPos), reinterpret_cast<void**>(&gOrigSetCursorPos)) == MH_OK)
+				MH_EnableHook(curFn);
+		}
+
+		// Wait briefly for game's graphics module before creating dummy swapchain
+		const wchar_t* waitMod = isDx11 ? L"d3d11.dll" : L"d3d12.dll";
+		for (int i = 0; i < 60 && !GetModuleHandleW(waitMod); ++i) Sleep(250);
+
+		const bool ok = isDx11 ? HookDx11Vtables() : HookDx12Vtables();
+		gReady.store(ok, std::memory_order_release);
+		log::Info("HUD overlay hook (%s): %s", isDx11 ? "DX11" : "DX12", ok ? "READY" : "FAILED");
+		return ok;
+	}
+
+	void Shutdown(bool processTerminating)
+	{
+		gTerminating.store(true, std::memory_order_release);
+		if (processTerminating) return;
+		if (gGameHwnd && gOrigWndProc)
+		{
+			SetWindowLongPtrW(gGameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(gOrigWndProc));
+			gOrigWndProc = nullptr;
+		}
+		if (gImGuiInit)
+		{
+			if (gIsDx11) ImGui_ImplDX11_Shutdown();
+			else if (gD12BackendInit) ImGui_ImplDX12_Shutdown();
+			ImGui_ImplWin32_Shutdown();
+			ImGui::DestroyContext();
+			gImGuiInit = false;
+		}
+		D11ReleaseRtv();
+		if (gD11Ctx) { gD11Ctx->Release(); gD11Ctx = nullptr; }
+		if (gD11Dev) { gD11Dev->Release(); gD11Dev = nullptr; }
+		Dx12ReleaseRenderTargets();
+		if (gD12CmdList) { gD12CmdList->Release(); gD12CmdList = nullptr; }
+		if (gD12SrvHeap) { gD12SrvHeap->Release(); gD12SrvHeap = nullptr; }
+		if (gD12RtvHeap) { gD12RtvHeap->Release(); gD12RtvHeap = nullptr; }
+		if (gD12FenceEvent) { CloseHandle(gD12FenceEvent); gD12FenceEvent = nullptr; }
+		if (gD12Fence) { gD12Fence->Release(); gD12Fence = nullptr; }
+		if (gD12Dev) { gD12Dev->Release(); gD12Dev = nullptr; }
+	}
+}
