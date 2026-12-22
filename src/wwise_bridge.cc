@@ -1,4 +1,5 @@
 #include "wwise_bridge.hh"
+#include "wwise_events_table.hh"
 #include "log.hh"
 #include "MinHook.h"
 
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 namespace cw
 {
@@ -17,6 +19,8 @@ namespace cw
 	{
 		using MuteBgMusicFn = void(*)(bool);
 		using ExecActionOnPlayingIdFn = void(*)(int, uint32_t, int32_t, int);
+		using GetWwiseIdFn = uint32_t(*)(const char*);
+		using PostEventIdFn = uint32_t(*)(uint32_t, uint64_t, uint32_t, void*, void*, uint32_t, void*, uint32_t);
 		using PostEventAnsiFn = uint32_t(*)(const char*, uint64_t, uint32_t, void*, void*, uint32_t, void*, uint32_t);
 		using PostEventWideFn = uint32_t(*)(const wchar_t*, uint64_t, uint32_t, void*, void*, uint32_t, void*, uint32_t);
 		using UpdateMusicTrackFn = void(*)(void*, const char*, uint64_t);
@@ -31,6 +35,8 @@ namespace cw
 
 		MuteBgMusicFn gMuteBgMusic = nullptr;
 		ExecActionOnPlayingIdFn gExecActionOnPid = nullptr;
+		GetWwiseIdFn gGetWwiseId = nullptr;
+		PostEventIdFn gOrigPostEventId = nullptr;
 		PostEventAnsiFn gOrigPostEventA = nullptr;
 		PostEventWideFn gOrigPostEventW = nullptr;
 		UpdateMusicTrackFn gOrigUpdateMusicTrack = nullptr;
@@ -47,6 +53,7 @@ namespace cw
 
 		std::mutex gTrackMutex;
 		WwiseYieldTracker gTracker;
+		std::unordered_map<uint32_t, const char*> gIdToName;
 		std::set<std::string> gLoggedUniqueEvents;
 		uint32_t gEeriePids[128]{};
 		size_t gEeriePidCount = 0;
@@ -56,6 +63,7 @@ namespace cw
 		std::atomic<uint64_t> gLastDialogueStartMs{ 0 };
 		std::atomic<bool> gHooksInstalled{ false };
 		std::atomic<bool> gLoggedFirstEvent{ false };
+		std::atomic<bool> gLoggedFirstEventId{ false };
 		std::atomic<bool> gLoggedFirstDlg{ false };
 		std::atomic<bool> gLoggedFirstMusicTrack{ false };
 
@@ -117,6 +125,28 @@ namespace cw
 					else ++i;
 				}
 			}
+		}
+
+		uint32_t HookPostEventId(uint32_t eventId, uint64_t goId, uint32_t flags, void* cb, void* cookie, uint32_t cExt, void* ext, uint32_t playingId)
+		{
+			const uint32_t ret = gOrigPostEventId(eventId, goId, flags, cb, cookie, cExt, ext, playingId);
+			if (!gLoggedFirstEventId.exchange(true, std::memory_order_relaxed))
+				log::Info("WwiseBridge live proof: first PostEventID=0x%08X", eventId);
+			auto it = gIdToName.find(eventId);
+			if (it != gIdToName.end())
+			{
+				const char* name = it->second;
+				const WwiseEventClass cls = ClassifyWwiseEvent(name);
+				if (cls != WwiseEventClass::OtherSfx)
+				{
+					std::lock_guard<std::mutex> lk(gTrackMutex);
+					LogUniqueEventLocked("PostID", name, cls);
+					gTracker.OnEvent(name, NowMs());
+					if (cls == WwiseEventClass::EerieAmbientStart || cls == WwiseEventClass::EerieAmbientStop)
+						TrackEeriePlayingIdLocked(ret, cls);
+				}
+			}
+			return ret;
 		}
 
 		uint32_t HookPostEventA(const char* name, uint64_t goId, uint32_t flags, void* cb, void* cookie, uint32_t cExt, void* ext, uint32_t playingId)
@@ -241,6 +271,10 @@ namespace cw
 			GetProcAddress(hSnd, "?MuteBackgroundMusic@SoundEngine@AK@@YAX_N@Z"));
 		gExecActionOnPid = reinterpret_cast<ExecActionOnPlayingIdFn>(
 			GetProcAddress(hSnd, "?ExecuteActionOnPlayingID@SoundEngine@AK@@YAXW4AkActionOnEventType@12@KJW4AkCurveInterpolation@@@Z"));
+		gGetWwiseId = reinterpret_cast<GetWwiseIdFn>(
+			GetProcAddress(hSnd, "?getWwiseIDFromString@snd@@YAIPEBD@Z"));
+		void* postId = reinterpret_cast<void*>(
+			GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKK_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
 		void* postA = reinterpret_cast<void*>(
 			GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEBD_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
 		void* postW = reinterpret_cast<void*>(
@@ -256,7 +290,25 @@ namespace cw
 		void* dlgPlay = reinterpret_cast<void*>(
 			GetProcAddress(hSnd, "?playDialogueLine@DialogueManager@snd@@QEAAII_KPEAVExternalSourceResource@2@H@Z"));
 
+		// Build O(1) numeric Wwise ID lookup map using Remedy's exact snd::getWwiseIDFromString().
+		gIdToName.clear();
+		if (gGetWwiseId)
+		{
+			auto addAll = [](const char* const* arr, size_t n) {
+				for (size_t i = 0; i < n; ++i)
+				{
+					const uint32_t id = gGetWwiseId(arr[i]);
+					if (id != 0) gIdToName[id] = arr[i];
+				}
+			};
+			addAll(wwise_tbl::kProtectedEvents, sizeof(wwise_tbl::kProtectedEvents) / sizeof(wwise_tbl::kProtectedEvents[0]));
+			addAll(wwise_tbl::kDiegeticEvents, sizeof(wwise_tbl::kDiegeticEvents) / sizeof(wwise_tbl::kDiegeticEvents[0]));
+			addAll(wwise_tbl::kEerieEvents, sizeof(wwise_tbl::kEerieEvents) / sizeof(wwise_tbl::kEerieEvents[0]));
+		}
+
 		bool anyHook = false;
+		if (postId && !gIdToName.empty() && MH_CreateHook(postId, reinterpret_cast<void*>(&HookPostEventId), reinterpret_cast<void**>(&gOrigPostEventId)) == MH_OK)
+		{ MH_EnableHook(postId); anyHook = true; }
 		if (postA && MH_CreateHook(postA, reinterpret_cast<void*>(&HookPostEventA), reinterpret_cast<void**>(&gOrigPostEventA)) == MH_OK)
 		{ MH_EnableHook(postA); anyHook = true; }
 		if (postW && MH_CreateHook(postW, reinterpret_cast<void*>(&HookPostEventW), reinterpret_cast<void**>(&gOrigPostEventW)) == MH_OK)
@@ -271,9 +323,9 @@ namespace cw
 		gHooksInstalled.store(anyHook, std::memory_order_release);
 		mReady = (gMuteBgMusic != nullptr || anyHook);
 
-		log::Info("WwiseBridge v0.3.1 attached to %ls (MuteBg=%p ExecPid=%p PostA=%p PostW=%p MusTrk=%p SndPost=%p DlgPlay=%p InputState=%d)",
+		log::Info("WwiseBridge v0.3.2 attached to %ls (MuteBg=%p ExecPid=%p PostID=%p[%zu ids] PostA=%p PostW=%p MusTrk=%p SndPost=%p DlgPlay=%p InputState=%d)",
 			sndName, reinterpret_cast<void*>(gMuteBgMusic), reinterpret_cast<void*>(gExecActionOnPid),
-			postA, postW, updMus, smPost, dlgPlay,
+			postId, gIdToName.size(), postA, postW, updMus, smPost, dlgPlay,
 			(gInputGetInst && gInputIsMenuOn && gInputIsLoadingOn && gInputIsGameOn) ? 1 : 0);
 		return mReady;
 	}

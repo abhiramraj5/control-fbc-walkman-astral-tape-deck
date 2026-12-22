@@ -63,19 +63,24 @@ namespace cw
 				return WwiseEventClass::ProtectedStart;
 		}
 
-		// 2. DIEGETIC: Vinyl records, motel/world radios, film projectors, arcade idle loops.
+		// 2. DIEGETIC: Vinyl records, motel/world radios, film projectors, Ahti's songs, arcade idle loops.
 		const bool isDiegetic =
 			Contains(s, "mus_diegetic_") ||
 			Contains(s, "motel_radio_") ||
+			Contains(s, "m05_radio_move") ||
+			Contains(s, "static_radio_interference") ||
 			Contains(s, "film_projector_") ||
 			Contains(s, "motel_ritual_projector") ||
-			Contains(s, "awe_arcade_machine_loop");
+			Contains(s, "awe_arcade_machine_loop") ||
+			Contains(s, "ahti_cart_tango") ||
+			Contains(s, "ahti_tango") ||
+			Contains(s, "ahti_bossanova");
 		if (isDiegetic)
 		{
-			if (isStop) return WwiseEventClass::DiegeticStop;
+			if (isStop || Contains(s, "death")) return WwiseEventClass::DiegeticStop;
 			if (isPause) return WwiseEventClass::DiegeticPause;
 			if (isResume) return WwiseEventClass::DiegeticResume;
-			if (isPlay && !Contains(s, "death")) return WwiseEventClass::DiegeticStart;
+			if (isPlay) return WwiseEventClass::DiegeticStart;
 		}
 
 		// 3. AMBIENT / SECTOR MUSIC (safe to mute via AK::SoundEngine::MuteBackgroundMusic).

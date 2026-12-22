@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.3.1 ready! In-game only: press H (or LB+D-Pad Left) for top-right Music Player; click header/List for Playlist; Shift+H / [X] to stop.");
+		cw::log::Info("ControlWalkman v0.3.2 ready! In-game only: press H (or LB+D-Pad Left) for top-right Music Player; click header/List for Playlist; Shift+H / [X] to stop.");
 		return 0;
 	}
 }

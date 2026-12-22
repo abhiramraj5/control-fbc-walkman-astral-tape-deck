@@ -32,6 +32,7 @@ namespace cw
 		uintptr_t gSeenMixers[6]{};
 		uintptr_t gLastAvatarPtr = 0;
 		uintptr_t gLastAnimSysPtr = 0;
+		thread_local void* tActiveAnimSys = nullptr;
 
 		bool HasSeenMixer(uintptr_t ptr)
 		{
@@ -73,12 +74,15 @@ namespace cw
 					log::Info("Stage2A v2 AnimSys [%d]: AnimationSystemComponent=%p", slot, self);
 				}
 			}
+			void* prev = tActiveAnimSys;
+			tActiveAnimSys = self;
 			gOrigAnimUpdatePost(self);
+			tActiveAnimSys = prev;
 		}
 
 		void HookMixerEvalPostPhysics(void* self, float dt, bool flag)
 		{
-			RecordMixer("evaluatePostPhysics", nullptr, self);
+			RecordMixer("evaluatePostPhysics", tActiveAnimSys, self);
 			gOrigMixerEvalPost(self, dt, flag);
 		}
 

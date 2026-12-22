@@ -5,6 +5,7 @@
 #include "log.hh"
 #include "walkman_state.hh"
 #include "wwise_classifier.hh"
+#include "wwise_events_table.hh"
 
 #include <Windows.h>
 #include <cassert>
@@ -84,6 +85,17 @@ int main()
 	CHECK(!yt.Evaluate(300000, false).shouldDuck, "Safety decay un-sticks missed stop event");
 	const auto menuHidden = yt.Evaluate(300000, false, true);
 	CHECK(menuHidden.hideHud && menuHidden.shouldYieldFull && menuHidden.reason == cw::YieldReason::MainMenuOrCinematic, "In-menu hides HUD and yields");
+
+	// 2b. Verify every event in wwise_events_table.hh classifies accurately (0 dead entries!)
+	for (const char* ev : cw::wwise_tbl::kProtectedEvents)
+		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ProtectedStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ProtectedStop, std::string("Protected table: ") + ev);
+	for (const char* ev : cw::wwise_tbl::kDiegeticEvents)
+	{
+		const auto c = cw::ClassifyWwiseEvent(ev);
+		CHECK(c == cw::WwiseEventClass::DiegeticStart || c == cw::WwiseEventClass::DiegeticStop || c == cw::WwiseEventClass::DiegeticPause || c == cw::WwiseEventClass::DiegeticResume, std::string("Diegetic table: ") + ev);
+	}
+	for (const char* ev : cw::wwise_tbl::kEerieEvents)
+		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::EerieAmbientStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::EerieAmbientStop, std::string("Eerie table: ") + ev);
 
 	// 3. Title sanitizer tests
 	CHECK(cw::CleanDisplayTitle("01 - Take_Control [320kbps]") == "Take Control", "Title clean");
