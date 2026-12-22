@@ -81,6 +81,8 @@ namespace cw
 			uint32_t playingId = 0;
 			uint64_t startMs = 0;
 			uint64_t lastLogMs = 0;
+			float smoothedOcc = 1.0f;
+			bool hasOccSample = false;
 			bool paused = false;
 			bool is2DTrack = false;
 			const char* tag = "";
@@ -244,6 +246,7 @@ namespace cw
 				AkVec3 lPos{};
 				bool gotListener = false;
 				float occ = 0.0f;
+				float obsOut = 0.0f, rawOcc = 0.0f;
 				if (gQGetListeners && gQGetListenerPos)
 				{
 					uint32_t lCount = 1;
@@ -259,7 +262,11 @@ namespace cw
 						{
 							float obs = 0.0f, o = 0.0f;
 							if (gQGetObsOcc(pr.goId, listenerId, &obs, &o) == kAkSuccess)
+							{
+								obsOut = obs;
+								rawOcc = o;
 								occ = std::clamp(std::max(o, obs * 0.6f), 0.0f, 1.0f);
+							}
 						}
 					}
 				}
@@ -274,12 +281,16 @@ namespace cw
 				}
 				if (!gotListener) continue;
 
+				// Smooth occlusion slightly so doorway boundaries feel analog instead of snapping
+				if (!pr.hasOccSample) { pr.smoothedOcc = occ; pr.hasOccSample = true; }
+				else pr.smoothedOcc = pr.smoothedOcc * 0.85f + occ * 0.15f;
+
 				const float dx = emTx.position.x - lPos.x;
 				const float dy = emTx.position.y - lPos.y;
 				const float dz = emTx.position.z - lPos.z;
 				const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 				const float maxRad = gQGetMaxRad ? gQGetMaxRad(pr.goId) : 0.0f;
-				const float scale = ComputePropProximityScale(dist, occ, maxRad, 0.0f);
+				const float scale = ComputePropProximityScale(dist, pr.smoothedOcc, maxRad, 0.0f);
 
 				if (scale < 0.96f)
 				{
@@ -290,12 +301,12 @@ namespace cw
 					}
 					hasAudible = true;
 				}
-				// Throttled live telemetry (every 4s while within 18m) to tune distances from real gameplay!
+				// Throttled live telemetry (every 4s while within 18m) to confirm exact distances & occlusion!
 				if (dist <= 18.0f && (pr.lastLogMs == 0 || (nowMs - pr.lastLogMs >= 4000ull)))
 				{
 					pr.lastLogMs = nowMs;
-					log::Info("PropDist '%s': dist=%.1fm occ=%.2f rad=%.1fm -> gain=%.2f",
-						pr.name.c_str(), dist, occ, maxRad, scale);
+					log::Info("PropDist '%s': dist=%.1fm obs=%.2f occ=%.2f sOcc=%.2f rad=%.1fm -> gain=%.2f",
+						pr.name.c_str(), dist, obsOut, rawOcc, pr.smoothedOcc, maxRad, scale);
 				}
 			}
 			return hasAudible;
@@ -469,7 +480,7 @@ namespace cw
 		gHooksInstalled.store(anyHook, std::memory_order_release);
 		mReady = (gMuteBgMusic != nullptr || anyHook);
 
-		log::Info("WwiseBridge v0.4.0 attached to %ls (PostID[%zu ids]=%d Spatial3D=%d ObsOcc=%d MaxRad=%d InputState=%d EerieFade=%dms)",
+		log::Info("WwiseBridge v0.4.1 attached to %ls (PostID[%zu ids]=%d Spatial3D=%d ObsOcc=%d MaxRad=%d InputState=%d EerieFade=%dms)",
 			sndName, gIdToName.size(), (gOrigPostEventId ? 1 : 0),
 			gHasSpatialQuery.load() ? 1 : 0, gQGetObsOcc ? 1 : 0, gQGetMaxRad ? 1 : 0,
 			(gInputGetInst && gInputIsMenuOn && gInputIsLoadingOn && gInputIsGameOn) ? 1 : 0,

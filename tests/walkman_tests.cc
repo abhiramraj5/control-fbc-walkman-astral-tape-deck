@@ -108,7 +108,7 @@ int main()
 	const float midGain = cw::ComputePropProximityScale(7.125f, 0.0f, 15.0f, 0.0f);
 	CHECK(midGain > 0.35f && midGain < 0.65f, "Mid-distance prop smoothly fades (~50%)");
 	const float wallGain = cw::ComputePropProximityScale(4.0f, 1.0f, 15.0f, 0.0f);
-	CHECK(wallGain >= 0.85f, "Thick wall occlusion keeps custom music loud");
+	CHECK(std::fabs(wallGain - 1.0f) < 0.001f, "Thick wall occlusion (occ=1.0) keeps custom music 100% with zero false DUCKED badge");
 
 	// 4. Config validation (blocks F=0x46 & F1-F12)
 	const fs::path tmpRoot = fs::temp_directory_path() / L"cw_unit_test";

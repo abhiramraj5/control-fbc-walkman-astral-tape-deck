@@ -202,8 +202,8 @@ namespace cw
 		// Smoothstep fade (silky analog feel walking toward/away from speakers!)
 		const float smooth = rawT * rawT * (3.0f - 2.0f * rawT);
 		const float occ = std::clamp(occlusion01, 0.0f, 1.0f);
-		// Thick wall occlusion softens ducking back toward 1.0 (glass ~0.35 partially opens; concrete 1.0 keeps music full).
-		const float audibleWeight = std::clamp(1.0f - occ * 0.90f, 0.0f, 1.0f);
+		// Thick wall occlusion fades ducking smoothly back to 1.0 (concrete wall occ=1.0 -> full 100% music, zero false "DUCKED" badge!).
+		const float audibleWeight = std::clamp(1.0f - occ, 0.0f, 1.0f);
 		const float duckAmount = (1.0f - smooth) * audibleWeight;
 		return std::clamp(1.0f - duckAmount * (1.0f - floorGain), floorGain, 1.0f);
 	}
