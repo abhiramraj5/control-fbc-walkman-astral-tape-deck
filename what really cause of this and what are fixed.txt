@@ -79,8 +79,9 @@ CONTROLWALKMAN v0.5.0 - EXCLUSIVE SHUM 1/2 + JUKEBOX PIVOT & SFX ROOT-CAUSE FIX
      contained zero ability SFX — only SM02 mission drone oop_evade_effect_drone).
    - Live audit of ControlWalkman.ini revealed Volume=92 (MaxOutputGain=0.90),
      pushing mastered music to linear gain 0.771 (-2.25 dB) right on top of
-     Control's native SFX mix. FFmpeg volumedetect on 15.29.43.04.mp4 measured
-     mean_volume -10.5 dB, max_volume 0.0 dB, and 10,665 clipped samples.
+     Control's native SFX mix. FFmpeg volumedetect on a live 1080p60 gameplay
+     capture measured mean_volume -10.5 dB, max_volume 0.0 dB, and 10,665
+     clipped samples.
    - Fix: Replaced the volume slider with 3 recommended SFX-safe presets backed
      by a MaxOutputGain=0.75 headroom cap:
        * Quiet    (35%) -> 0.107 gain (-19.4 dB)
