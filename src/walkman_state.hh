@@ -32,6 +32,7 @@ namespace cw
 		bool pausedByUser = false;
 		bool yieldedFull = false;
 		bool ducked = false;
+		bool hiddenByMenu = false;
 		YieldReason yieldReason = YieldReason::None;
 		WalkmanConfig config;
 		std::vector<std::string> playlists; // "All", "Liked", folders...
@@ -51,7 +52,7 @@ namespace cw
 		void Shutdown(bool processTerminating = false);
 
 		void RescanLibrary();
-		void Tick(uint64_t nowMs, YieldStatus yield, bool& outShouldMuteAmbientMusic);
+		void Tick(uint64_t nowMs, YieldStatus yield, bool& outShouldMuteAmbientMusic, bool& outSuppressEerieAmbient);
 
 		// User controls
 		void OnToggleHotkey(uint64_t nowMs);   // 'H' (Headphones): Off->PickerOpen, PickerOpen->Minimized (if playing)/Off, Minimized->PickerOpen
@@ -111,6 +112,7 @@ namespace cw
 		bool mConfigDirty = false;
 		bool mYieldedFull = false;
 		bool mDucked = false;
+		bool mHiddenByMenu = false;
 		YieldReason mYieldReason = YieldReason::None;
 		std::atomic<int> mUiMode{ 0 };
 		std::atomic<bool> mPointerMode{ false };

@@ -12,6 +12,7 @@ namespace cw
 		void Shutdown(bool processTerminating = false);
 
 		void SetGameMusicMuted(bool mute);
+		void SetEerieAmbientSuppressed(bool suppress);
 		bool IsReady() const { return mReady; }
 		bool IsDialogueActive() const;
 		YieldStatus PollYield(bool gamePaused);
@@ -19,5 +20,6 @@ namespace cw
 	private:
 		bool mReady = false;
 		bool mMutedState = false;
+		bool mEerieSuppressed = false;
 	};
 }

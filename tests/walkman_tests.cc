@@ -60,6 +60,11 @@ int main()
 	CHECK(cw::ClassifyWwiseEvent("stop_env_gen_film_projector_loop_001") == cw::WwiseEventClass::DiegeticStop, "Projector stop");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_executive_01") == cw::WwiseEventClass::AmbientMusicStart, "Executive ambient");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_reseach_02") == cw::WwiseEventClass::AmbientMusicStart, "Research typo ambient");
+	CHECK(cw::ClassifyWwiseEvent("play_game_tell_awe_arcade_begin_transition_001") == cw::WwiseEventClass::ProtectedStart, "Arcade SHUM transition protected");
+	CHECK(cw::ClassifyWwiseEvent("play_env_hiss_presence_loop_001") == cw::WwiseEventClass::EerieAmbientStart, "Hiss presence loop eerie");
+	CHECK(cw::ClassifyWwiseEvent("stop_env_hiss_presence_loop_001") == cw::WwiseEventClass::EerieAmbientStop, "Hiss presence stop");
+	CHECK(cw::ClassifyWwiseEvent("play_env_kit_abstract_drone_dark_001") == cw::WwiseEventClass::EerieAmbientStart, "Dark drone eerie");
+	CHECK(cw::ClassifyWwiseEvent("play_env_dlc01_catroom_the_chanting_001") == cw::WwiseEventClass::EerieAmbientStart, "Chanting eerie");
 	CHECK(cw::ClassifyWwiseEvent("play_sfx_weapon_grip_fire") == cw::WwiseEventClass::OtherSfx, "Gun SFX untouched");
 
 	// 2. Yield tracker tests
@@ -77,6 +82,8 @@ int main()
 	CHECK(!yt.Evaluate(4200, false).shouldDuck, "After radio+voice un-ducks");
 	yt.OnEvent("play_env_gen_film_projector_loop_001", 5000);
 	CHECK(!yt.Evaluate(300000, false).shouldDuck, "Safety decay un-sticks missed stop event");
+	const auto menuHidden = yt.Evaluate(300000, false, true);
+	CHECK(menuHidden.hideHud && menuHidden.shouldYieldFull && menuHidden.reason == cw::YieldReason::MainMenuOrCinematic, "In-menu hides HUD and yields");
 
 	// 3. Title sanitizer tests
 	CHECK(cw::CleanDisplayTitle("01 - Take_Control [320kbps]") == "Take Control", "Title clean");

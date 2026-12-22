@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -35,14 +36,23 @@ namespace cw::hud
 		std::atomic<bool> gTerminating{ false };
 		bool gImGuiInit = false;
 		bool gLastMutedSent = false;
+		bool gLastEerieSent = false;
 		bool gPrevCombo = false;
 		double gStartTimeSec = 0.0;
+		uintptr_t gSelfStart = 0;
+		uintptr_t gSelfEnd = 0;
 
-		// Input/camera lock hooks (used ONLY while pointerMode == true)
+		// Persistent glyph range storage for ImGui Unicode fonts (Segoe UI + Nirmala UI)
+		ImVector<ImWchar> gMainGlyphRanges;
+		ImVector<ImWchar> gIndicGlyphRanges;
+
+		// Input/camera/weapon-fire isolation hooks (active ONLY while pointerMode == true in-game)
 		using GetRawInputDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
 		using SetCursorPosFn = BOOL(WINAPI*)(int, int);
+		using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
 		GetRawInputDataFn gOrigRawInput = nullptr;
 		SetCursorPosFn gOrigSetCursorPos = nullptr;
+		GetAsyncKeyStateFn gOrigGetAsyncKeyState = nullptr;
 
 		// DXGI / D3D hooks
 		using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
@@ -84,6 +94,138 @@ namespace cw::hud
 			QueryPerformanceFrequency(&freq);
 			QueryPerformanceCounter(&ctr);
 			return static_cast<double>(ctr.QuadPart) / static_cast<double>(freq.QuadPart);
+		}
+
+		// UTF-8 safe truncation so multibyte Unicode titles never split into broken '?' boxes
+		std::string TruncateUtf8(const std::string& s, size_t maxChars)
+		{
+			size_t chars = 0, i = 0;
+			const size_t n = s.size();
+			while (i < n)
+			{
+				const unsigned char c = static_cast<unsigned char>(s[i]);
+				size_t len = 1;
+				if ((c & 0xE0) == 0xC0) len = 2;
+				else if ((c & 0xF0) == 0xE0) len = 3;
+				else if ((c & 0xF8) == 0xF0) len = 4;
+				if (i + len > n) break;
+				if (chars + 1 > maxChars)
+				{
+					// Drop trailing 2 codepoints and append ".."
+					size_t cut = 0, kept = 0, target = (maxChars > 2) ? (maxChars - 2) : 0;
+					while (cut < n && kept < target)
+					{
+						const unsigned char b = static_cast<unsigned char>(s[cut]);
+						size_t bl = 1;
+						if ((b & 0xE0) == 0xC0) bl = 2;
+						else if ((b & 0xF0) == 0xE0) bl = 3;
+						else if ((b & 0xF8) == 0xF0) bl = 4;
+						if (cut + bl > n) break;
+						cut += bl;
+						++kept;
+					}
+					return s.substr(0, cut) + "..";
+				}
+				i += len;
+				++chars;
+			}
+			return s;
+		}
+
+		void CaptureSelfBounds()
+		{
+			HMODULE hMod = nullptr;
+			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&CaptureSelfBounds), &hMod) && hMod)
+			{
+				auto base = reinterpret_cast<uintptr_t>(hMod);
+				auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+				if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+				{
+					auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+					if (nt->Signature == IMAGE_NT_SIGNATURE)
+					{
+						gSelfStart = base;
+						gSelfEnd = base + nt->OptionalHeader.SizeOfImage;
+					}
+				}
+			}
+		}
+
+		bool IsMouseMsg(UINT msg)
+		{
+			return (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK ||
+			        msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK ||
+			        msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP || msg == WM_MBUTTONDBLCLK ||
+			        msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK ||
+			        msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL);
+		}
+
+		void LoadUnicodeFonts(ImGuiIO& io)
+		{
+			wchar_t winDir[MAX_PATH]{};
+			if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0)
+			{
+				io.Fonts->AddFontDefault();
+				return;
+			}
+			char segoePath[MAX_PATH]{}, nirmalaPath[MAX_PATH]{};
+			std::snprintf(segoePath, sizeof(segoePath), "%ls\\Fonts\\segoeui.ttf", winDir);
+			std::snprintf(nirmalaPath, sizeof(nirmalaPath), "%ls\\Fonts\\Nirmala.ttc", winDir);
+
+			if (GetFileAttributesA(segoePath) == INVALID_FILE_ATTRIBUTES)
+			{
+				io.Fonts->AddFontDefault();
+				log::Warn("Segoe UI font missing; fell back to default ASCII font.");
+				return;
+			}
+
+			ImFontGlyphRangesBuilder mb;
+			mb.AddRanges(io.Fonts->GetGlyphRangesDefault());
+			static const ImWchar kExtraRanges[] = {
+				0x00A0, 0x024F, // Latin-1 Supplement & Extended-A/B
+				0x2000, 0x206F, // General punctuation (smart quotes, dashes, ellipsis, bullet)
+				0x2190, 0x21FF, // Arrows
+				0x25A0, 0x25FF, // Geometric shapes
+				0x2600, 0x26FF, // Misc symbols (music notes, stars)
+				0
+			};
+			mb.AddRanges(kExtraRanges);
+			mb.BuildRanges(&gMainGlyphRanges);
+
+			ImFontConfig cfg;
+			cfg.OversampleH = 2;
+			cfg.OversampleV = 2;
+			cfg.PixelSnapH = false;
+			io.Fonts->AddFontFromFileTTF(segoePath, 16.0f, &cfg, gMainGlyphRanges.Data);
+
+			bool mergedIndic = false;
+			if (GetFileAttributesA(nirmalaPath) != INVALID_FILE_ATTRIBUTES)
+			{
+				static const ImWchar kIndicRanges[] = {
+					0x0900, 0x097F, // Devanagari (Hindi/Marathi)
+					0x0980, 0x09FF, // Bengali
+					0x0A00, 0x0A7F, // Gurmukhi
+					0x0A80, 0x0AFF, // Gujarati
+					0x0B80, 0x0BFF, // Tamil
+					0x0C00, 0x0C7F, // Telugu
+					0x0C80, 0x0CFF, // Kannada
+					0x0D00, 0x0D7F, // Malayalam
+					0
+				};
+				ImFontGlyphRangesBuilder ib;
+				ib.AddRanges(kIndicRanges);
+				ib.BuildRanges(&gIndicGlyphRanges);
+
+				ImFontConfig mcfg;
+				mcfg.MergeMode = true;
+				mcfg.FontNo = 0;
+				mcfg.OversampleH = 2;
+				mcfg.OversampleV = 1;
+				mcfg.PixelSnapH = false;
+				mergedIndic = (io.Fonts->AddFontFromFileTTF(nirmalaPath, 16.5f, &mcfg, gIndicGlyphRanges.Data) != nullptr);
+			}
+			log::Info("Loaded Unicode font: Segoe UI%s", mergedIndic ? " + Nirmala UI (Indic)" : "");
 		}
 
 		void Dx12SrvAlloc(ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* outCpu, D3D12_GPU_DESCRIPTOR_HANDLE* outGpu)
@@ -219,6 +361,7 @@ namespace cw::hud
 					ri->data.mouse.lLastX = 0;
 					ri->data.mouse.lLastY = 0;
 					ri->data.mouse.usButtonFlags = 0;
+					ri->data.mouse.usButtonData = 0;
 				}
 			}
 			return res;
@@ -230,14 +373,35 @@ namespace cw::hud
 			return gOrigSetCursorPos(x, y);
 		}
 
+		// Blocks Control's input_rmdwin10_f.dll from reading mouse fire/aim buttons while clicking the Music Player!
+		SHORT WINAPI HookGetAsyncKeyState(int vKey)
+		{
+			if (gCtrl && gCtrl->IsPointerMode() &&
+				(vKey == VK_LBUTTON || vKey == VK_RBUTTON || vKey == VK_MBUTTON ||
+				 vKey == VK_XBUTTON1 || vKey == VK_XBUTTON2))
+			{
+				const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+				if (!(gSelfStart && caller >= gSelfStart && caller < gSelfEnd))
+					return 0;
+			}
+			return gOrigGetAsyncKeyState(vKey);
+		}
+
 		LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		{
 			if (gCtrl && gImGuiInit)
 			{
 				const auto snap = gCtrl->GetSnapshot();
-				const bool pickerOpen = (snap.uiMode == WalkmanUiMode::PickerOpen);
-				if (snap.pointerMode)
+				const bool activePointer = snap.pointerMode && !snap.hiddenByMenu;
+				const bool pickerOpen = (snap.uiMode == WalkmanUiMode::PickerOpen) && !snap.hiddenByMenu;
+
+				if (activePointer)
+				{
 					ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+					// Swallow ALL mouse events while interacting with the Music Player so the Service Weapon NEVER fires!
+					if (IsMouseMsg(msg))
+						return 0;
+				}
 
 				if (msg == WM_KEYDOWN && !(lp & (1 << 30)))
 				{
@@ -245,14 +409,13 @@ namespace cw::hud
 					const int vk = static_cast<int>(wp);
 					if (vk == snap.config.toggleKeyVk)
 					{
-						if (GetKeyState(VK_SHIFT) & 0x8000) gCtrl->OnStopAndClose();
-						else gCtrl->OnToggleHotkey(now);
-						return 0;
+						if (GetKeyState(VK_SHIFT) & 0x8000) { gCtrl->OnStopAndClose(); return 0; }
+						if (!snap.hiddenByMenu) { gCtrl->OnToggleHotkey(now); return 0; }
 					}
 					if (pickerOpen)
 					{
 						// ZERO character-movement or combat keys intercepted:
-						// Arrow keys, WASD, Space, R (Reload), C (Crouch), F (Interact), and F1-F12 remain 100% native to Control!
+						// Arrows, WASD, Space, Enter, R (Reload), C (Crouch), F (Interact), and F1-F12 remain 100% native to Control!
 						if (vk == snap.config.stopKeyVk) { gCtrl->OnStopAndClose(); return 0; }
 						if (vk == 'U') { gCtrl->RescanLibrary(); return 0; }
 						if (vk == VK_TAB) { gCtrl->CyclePlaylist(+1); return 0; }
@@ -279,7 +442,7 @@ namespace cw::hud
 		{
 			if (!gCtrl) return;
 			const auto snap = gCtrl->GetSnapshot();
-			if (!snap.config.gamepadCombo) return;
+			if (!snap.config.gamepadCombo || snap.hiddenByMenu) return;
 			XINPUT_STATE st{};
 			if (XInputGetState(0, &st) == ERROR_SUCCESS)
 			{
@@ -295,45 +458,78 @@ namespace cw::hud
 			const float w = 44.0f * s, h = 26.0f * s;
 			const ImVec2 tl(center.x - w * 0.5f, center.y - h * 0.5f);
 			const ImVec2 br(center.x + w * 0.5f, center.y + h * 0.5f);
-			dl->AddRectFilled(tl, br, IM_COL32(18, 20, 24, 255), 3.0f * s);
-			dl->AddRect(tl, br, IM_COL32(214, 40, 40, 210), 3.0f * s, 0, 1.2f);
+			dl->AddRectFilled(tl, br, IM_COL32(18, 21, 28, 255), 4.0f * s);
+			dl->AddRect(tl, br, IM_COL32(214, 48, 48, 220), 4.0f * s, 0, 1.2f);
 			const float r = 6.2f * s;
-			const float angle = spinning ? static_cast<float>(elapsed * 3.8) : 0.0f;
+			const float angle = spinning ? static_cast<float>(elapsed * 4.0) : 0.0f;
 			for (int k = 0; k < 2; ++k)
 			{
 				const ImVec2 c(center.x + (k == 0 ? -11.0f : 11.0f) * s, center.y - 1.0f * s);
-				dl->AddCircleFilled(c, r, IM_COL32(36, 38, 44, 255), 16);
-				dl->AddCircle(c, r, IM_COL32(220, 224, 232, 180), 16, 1.0f);
+				dl->AddCircleFilled(c, r, IM_COL32(34, 38, 48, 255), 16);
+				dl->AddCircle(c, r, IM_COL32(226, 230, 238, 190), 16, 1.0f);
 				for (int sp = 0; sp < 3; ++sp)
 				{
 					const float a = angle + sp * 2.094395f;
 					dl->AddLine(c, ImVec2(c.x + std::cos(a) * (r * 0.72f), c.y + std::sin(a) * (r * 0.72f)),
-						IM_COL32(236, 238, 242, 230), 1.3f);
+						IM_COL32(240, 242, 246, 235), 1.3f);
 				}
 			}
-			dl->AddRectFilled(ImVec2(tl.x + 8 * s, br.y - 4 * s), ImVec2(br.x - 8 * s, br.y - 1.5f * s), IM_COL32(214, 40, 40, 180));
+			dl->AddRectFilled(ImVec2(tl.x + 8 * s, br.y - 4 * s), ImVec2(br.x - 8 * s, br.y - 1.6f * s), IM_COL32(214, 48, 48, 200));
 		}
 
 		void DrawEqBars(ImDrawList* dl, ImVec2 origin, float s, const std::array<float, 5>& bars, bool active)
 		{
+			const float maxH = 18.0f * s;
 			for (int i = 0; i < 5; ++i)
 			{
-				const float lvl = active ? std::clamp(bars[i], 0.08f, 1.0f) : 0.08f;
-				const float bh = (18.0f * lvl) * s;
-				const float x = origin.x + i * 5.0f * s;
-				dl->AddRectFilled(ImVec2(x, origin.y + 18.0f * s - bh), ImVec2(x + 3.0f * s, origin.y + 18.0f * s),
-					active ? IM_COL32(214, 40, 40, 240) : IM_COL32(120, 126, 136, 140), 1.0f);
+				const float lvl = active ? std::clamp(bars[i], 0.10f, 1.0f) : 0.10f;
+				const float bh = maxH * lvl;
+				const float x = origin.x + i * 5.6f * s;
+				dl->AddRectFilled(ImVec2(x, origin.y + maxH - bh), ImVec2(x + 3.4f * s, origin.y + maxH),
+					active ? IM_COL32(230, 56, 56, 245) : IM_COL32(120, 126, 140, 130), 1.5f * s);
 			}
+		}
+
+		// Sleek thin clickable progress / volume bar (replaces boxy SliderFloat/SliderInt)
+		bool ThinProgressBar(const char* id, ImVec2 pos, float width, float hitH, float s, float& val01, bool enabled)
+		{
+			ImGui::SetCursorPos(pos);
+			ImGui::InvisibleButton(id, ImVec2(width, hitH));
+			const bool hovered = ImGui::IsItemHovered();
+			const bool active = ImGui::IsItemActive();
+			bool changed = false;
+
+			const ImVec2 mn = ImGui::GetItemRectMin();
+			const ImVec2 mx = ImGui::GetItemRectMax();
+			if (enabled && (active || (hovered && ImGui::IsMouseClicked(0))))
+			{
+				const float f = std::clamp((ImGui::GetIO().MousePos.x - mn.x) / std::max(width, 1.0f), 0.0f, 1.0f);
+				val01 = f;
+				changed = true;
+			}
+
+			ImDrawList* dl = ImGui::GetWindowDrawList();
+			const float cy = (mn.y + mx.y) * 0.5f;
+			const float th = (hovered || active) ? (4.5f * s) : (3.2f * s);
+			dl->AddRectFilled(ImVec2(mn.x, cy - th * 0.5f), ImVec2(mx.x, cy + th * 0.5f), IM_COL32(48, 52, 64, 210), th * 0.5f);
+			const float fillX = mn.x + width * std::clamp(val01, 0.0f, 1.0f);
+			if (fillX > mn.x + 1.0f)
+				dl->AddRectFilled(ImVec2(mn.x, cy - th * 0.5f), ImVec2(fillX, cy + th * 0.5f), IM_COL32(226, 52, 52, 255), th * 0.5f);
+			if (enabled && (hovered || active))
+				dl->AddCircleFilled(ImVec2(fillX, cy), 5.2f * s, IM_COL32(246, 248, 252, 255), 14);
+			else if (val01 > 0.0f)
+				dl->AddCircleFilled(ImVec2(fillX, cy), 3.4f * s, IM_COL32(240, 242, 248, 230), 12);
+			return changed;
 		}
 
 		const char* YieldLabel(const WalkmanSnapshot& snap)
 		{
 			if (snap.yieldedFull)
-				return (snap.yieldReason == YieldReason::AshtrayMazeOrProtected) ? "YIELDED: MAZE/GAME" : "YIELDED: MENU";
+				return (snap.yieldReason == YieldReason::AshtrayMazeOrProtected) ? "YIELDED: MAZE" : "YIELDED";
 			if (snap.ducked)
 			{
 				if (snap.yieldReason == YieldReason::DialogueOrVoice) return "DUCKED: VOICE";
-				if (snap.yieldReason == YieldReason::DiegeticRadioOrProjector) return "DUCKED: RADIO/PROJ";
+				if (snap.yieldReason == YieldReason::DiegeticRadioOrProjector) return "DUCKED: RADIO";
 				if (snap.yieldReason == YieldReason::PauseMenu) return "PAUSED";
 			}
 			if (snap.pausedByUser) return "PAUSED";
@@ -352,140 +548,153 @@ namespace cw::hud
 		{
 			if (!gCtrl) return;
 			const auto snap = gCtrl->GetSnapshot();
-			if (snap.uiMode == WalkmanUiMode::Off) return;
-
 			ImGuiIO& io = ImGui::GetIO();
-			io.MouseDrawCursor = snap.pointerMode; // Visible cursor while music player is open (locked camera)
+			// In-game only: hide completely on Main Menu, Options, Pause, and Loading screens!
+			if (snap.hiddenByMenu || snap.uiMode == WalkmanUiMode::Off)
+			{
+				io.MouseDrawCursor = false;
+				return;
+			}
+
+			io.MouseDrawCursor = snap.pointerMode;
 			const float s = std::clamp(snap.config.overlayScale, 0.75f, 1.75f) * std::clamp(io.DisplaySize.y / 1080.0f, 0.72f, 2.0f);
 			const double elapsed = NowSec() - gStartTimeSec;
 			const uint64_t nowMs = GetTickCount64();
 
-			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.043f, 0.047f, 0.055f, 0.92f));
-			ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.28f, 0.30f, 0.34f, 0.92f));
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.13f, 0.16f, 0.96f));
-			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.16f, 0.16f, 0.88f));
-			ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.84f, 0.16f, 0.16f, 1.0f));
-			ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.14f, 0.15f, 0.18f, 0.95f));
-			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.93f, 0.94f, 0.96f, 1.0f));
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 5.0f * s);
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.1f);
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.045f, 0.052f, 0.070f, 0.88f));
+			ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.36f, 0.44f, 0.55f));
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.15f, 0.20f, 0.90f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.20f, 0.20f, 0.92f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.14f, 0.14f, 1.0f));
+			ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.14f, 0.18f, 0.90f));
+			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.95f, 0.98f, 1.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * s);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * s);
 
-			// Top-right corner anchor (never overlaps combat, minimap, or objectives)
+			// Top-right corner anchor (in-game only — clear of combat, objectives, and menu banners)
 			ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 18.0f * s, 18.0f * s), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
 			const ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
+				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
 				(snap.pointerMode ? 0 : ImGuiWindowFlags_NoInputs);
 
 			if (snap.uiMode == WalkmanUiMode::PlayingMinimized)
 			{
-				const float pw = 264.0f * s, ph = 50.0f * s;
+				const float pw = 316.0f * s, ph = 54.0f * s;
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_pill", nullptr, wf))
 				{
 					ImDrawList* dl = ImGui::GetWindowDrawList();
 					const ImVec2 wp = ImGui::GetWindowPos();
-					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 2.5f * s), IM_COL32(214, 40, 40, 255));
-					DrawCassetteReels(dl, ImVec2(wp.x + 28 * s, wp.y + ph * 0.5f + 1.0f * s), s * 0.78f, snap.isPlaying, elapsed);
-					DrawEqBars(dl, ImVec2(wp.x + pw - 38 * s, wp.y + 16 * s), s, snap.playback.eqBars, snap.isPlaying);
+					// Subtle top hairline + live crimson song progress bar
+					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 2.5f * s), IM_COL32(60, 64, 76, 170), 2.0f * s);
+					const float frac = (snap.hasTrack && snap.playback.durationSec > 0.0)
+						? static_cast<float>(std::clamp(snap.playback.positionSec / snap.playback.durationSec, 0.0, 1.0)) : 0.0f;
+					if (frac > 0.0f)
+						dl->AddRectFilled(wp, ImVec2(wp.x + pw * frac, wp.y + 2.5f * s), IM_COL32(226, 52, 52, 255), 2.0f * s);
 
-					ImGui::SetCursorPos(ImVec2(54 * s, 8 * s));
-					std::string title = snap.hasTrack ? snap.playback.currentTrack.title : "No Track";
-					if (title.size() > 22) title = title.substr(0, 21) + "..";
+					DrawCassetteReels(dl, ImVec2(wp.x + 29 * s, wp.y + ph * 0.5f + 1.0f * s), s * 0.78f, snap.isPlaying, elapsed);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 42 * s, wp.y + 18 * s), s, snap.playback.eqBars, snap.isPlaying);
+
+					ImGui::SetCursorPos(ImVec2(58 * s, 9 * s));
+					std::string title = snap.hasTrack ? TruncateUtf8(snap.playback.currentTrack.title, 25) : "No Track";
 					ImGui::TextUnformatted(title.c_str());
 
-					ImGui::SetCursorPos(ImVec2(54 * s, 26 * s));
-					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.16f, 0.16f, 1.0f));
-					ImGui::Text("%s  [H] Open", YieldLabel(snap));
+					ImGui::SetCursorPos(ImVec2(58 * s, 29 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.30f, 0.30f, 1.0f));
+					ImGui::Text("%s  [H]", YieldLabel(snap));
 					ImGui::PopStyleColor();
 				}
 				ImGui::End();
 			}
 			else
 			{
-				const float pw = 336.0f * s;
-				const float ph = snap.playlistExpanded ? (396.0f * s) : (136.0f * s);
+				const float pw = 356.0f * s;
+				const float ph = snap.playlistExpanded ? (412.0f * s) : (140.0f * s);
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_player", nullptr, wf))
 				{
 					ImDrawList* dl = ImGui::GetWindowDrawList();
 					const ImVec2 wp = ImGui::GetWindowPos();
-					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.0f * s), IM_COL32(214, 40, 40, 255));
+					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.0f * s), IM_COL32(226, 52, 52, 255), 2.0f * s);
 
-					// Clickable top header card (clicking opens/closes the Playlist drawer!)
-					ImGui::SetCursorPos(ImVec2(8 * s, 10 * s));
-					if (ImGui::InvisibleButton("##cw_hdr_click", ImVec2(pw - 68 * s, 44 * s)))
+					// Clickable header card opens/closes Playlist drawer
+					ImGui::SetCursorPos(ImVec2(8 * s, 8 * s));
+					if (ImGui::InvisibleButton("##cw_hdr_click", ImVec2(pw - 74 * s, 46 * s)))
 						gCtrl->TogglePlaylistExpanded(nowMs);
-					DrawCassetteReels(dl, ImVec2(wp.x + 32 * s, wp.y + 32 * s), s * 0.92f, snap.isPlaying, elapsed);
-					DrawEqBars(dl, ImVec2(wp.x + pw - 102 * s, wp.y + 22 * s), s, snap.playback.eqBars, snap.isPlaying);
+					DrawCassetteReels(dl, ImVec2(wp.x + 33 * s, wp.y + 32 * s), s * 0.90f, snap.isPlaying, elapsed);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 104 * s, wp.y + 22 * s), s, snap.playback.eqBars, snap.isPlaying);
 
-					ImGui::SetCursorPos(ImVec2(62 * s, 11 * s));
-					std::string title = snap.hasTrack ? snap.playback.currentTrack.title : "Click to open Playlist";
-					if (title.size() > 21) title = title.substr(0, 20) + "..";
+					ImGui::SetCursorPos(ImVec2(64 * s, 11 * s));
+					std::string title = snap.hasTrack ? TruncateUtf8(snap.playback.currentTrack.title, 22) : "Click to open Playlist";
 					ImGui::TextUnformatted(title.c_str());
 
-					ImGui::SetCursorPos(ImVec2(62 * s, 30 * s));
-					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.16f, 0.16f, 1.0f));
-					char tCur[16]{ "0:00" }, tTot[16]{ "0:00" };
-					if (snap.hasTrack) { FormatTime(snap.playback.positionSec, tCur, sizeof(tCur)); FormatTime(snap.playback.durationSec, tTot, sizeof(tTot)); }
-					ImGui::Text("%s  %s/%s", YieldLabel(snap), tCur, tTot);
+					ImGui::SetCursorPos(ImVec2(64 * s, 31 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.30f, 0.30f, 1.0f));
+					if (snap.hasTrack)
+					{
+						char tCur[16]{ "0:00" }, tTot[16]{ "0:00" };
+						FormatTime(snap.playback.positionSec, tCur, sizeof(tCur));
+						FormatTime(snap.playback.durationSec, tTot, sizeof(tTot));
+						ImGui::Text("%s  %s / %s", YieldLabel(snap), tCur, tTot);
+					}
+					else
+					{
+						ImGui::Text("%s  %zu songs", YieldLabel(snap), snap.tracks.size());
+					}
 					ImGui::PopStyleColor();
 
 					// Minimize & Stop/Close buttons
-					ImGui::SetCursorPos(ImVec2(pw - 56 * s, 12 * s));
-					if (ImGui::Button("-##cw_min", ImVec2(22 * s, 22 * s))) gCtrl->OnToggleMinimize(nowMs);
-					ImGui::SetCursorPos(ImVec2(pw - 30 * s, 12 * s));
-					if (ImGui::Button("X##cw_close", ImVec2(22 * s, 22 * s))) gCtrl->OnStopAndClose();
+					ImGui::SetCursorPos(ImVec2(pw - 60 * s, 13 * s));
+					if (ImGui::Button("-##cw_min", ImVec2(24 * s, 24 * s))) gCtrl->OnToggleMinimize(nowMs);
+					ImGui::SetCursorPos(ImVec2(pw - 32 * s, 13 * s));
+					if (ImGui::Button("X##cw_close", ImVec2(24 * s, 24 * s))) gCtrl->OnStopAndClose();
 
-					// Clickable Seek Bar
-					ImGui::SetCursorPos(ImVec2(10 * s, 58 * s));
+					// Sleek thin clickable Seek Bar
 					float posFrac = (snap.hasTrack && snap.playback.durationSec > 0.0)
 						? static_cast<float>(std::clamp(snap.playback.positionSec / snap.playback.durationSec, 0.0, 1.0)) : 0.0f;
-					ImGui::SetNextItemWidth(pw - 20 * s);
-					if (ImGui::SliderFloat("##cw_seek", &posFrac, 0.0f, 1.0f, ""))
+					if (ThinProgressBar("##cw_seek", ImVec2(12 * s, 58 * s), pw - 24 * s, 16 * s, s, posFrac, snap.hasTrack))
 						gCtrl->SeekFraction(posFrac, nowMs);
 
-					// Transport Row: |<  Play/Pause  >|  SHF  RPT  Playlist
-					ImGui::SetCursorPos(ImVec2(10 * s, 82 * s));
-					if (ImGui::Button("|<##cw_prev", ImVec2(32 * s, 24 * s))) gCtrl->PrevTrack(nowMs);
-					ImGui::SameLine(0, 4 * s);
-					if (ImGui::Button(snap.isPlaying ? "||##cw_pp" : "Play##cw_pp", ImVec2(44 * s, 24 * s))) gCtrl->TogglePlayPause(nowMs);
-					ImGui::SameLine(0, 4 * s);
-					if (ImGui::Button(">|##cw_next", ImVec2(32 * s, 24 * s))) gCtrl->NextTrack(false, nowMs);
-					ImGui::SameLine(0, 6 * s);
-					if (snap.config.shuffle) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.12f, 0.12f, 0.95f));
-					if (ImGui::Button("SHF##cw_shf", ImVec2(38 * s, 24 * s))) gCtrl->ToggleShuffle(nowMs);
+					// Balanced Transport Row: |<  Play/||  >|  SHF  ALL  List
+					ImGui::SetCursorPos(ImVec2(12 * s, 80 * s));
+					if (ImGui::Button("|<##cw_prev", ImVec2(36 * s, 26 * s))) gCtrl->PrevTrack(nowMs);
+					ImGui::SameLine(0, 5 * s);
+					if (ImGui::Button(snap.isPlaying ? "||##cw_pp" : "Play##cw_pp", ImVec2(54 * s, 26 * s))) gCtrl->TogglePlayPause(nowMs);
+					ImGui::SameLine(0, 5 * s);
+					if (ImGui::Button(">|##cw_next", ImVec2(36 * s, 26 * s))) gCtrl->NextTrack(false, nowMs);
+					ImGui::SameLine(0, 8 * s);
+					if (snap.config.shuffle) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.14f, 0.14f, 0.95f));
+					if (ImGui::Button("SHF##cw_shf", ImVec2(42 * s, 26 * s))) gCtrl->ToggleShuffle(nowMs);
 					if (snap.config.shuffle) ImGui::PopStyleColor();
-					ImGui::SameLine(0, 4 * s);
+					ImGui::SameLine(0, 5 * s);
 					const char* rptLbl = (snap.config.repeat == RepeatMode::All) ? "ALL" : (snap.config.repeat == RepeatMode::One ? "1x" : "OFF");
-					if (ImGui::Button(rptLbl, ImVec2(36 * s, 24 * s))) gCtrl->CycleRepeat(nowMs);
-					ImGui::SameLine(0, 6 * s);
-					if (snap.playlistExpanded) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.16f, 0.95f));
-					if (ImGui::Button(snap.playlistExpanded ? "Hide##cw_pl" : "List##cw_pl", ImVec2(pw - 224 * s, 24 * s)))
+					if (ImGui::Button(rptLbl, ImVec2(42 * s, 26 * s))) gCtrl->CycleRepeat(nowMs);
+					ImGui::SameLine(0, 8 * s);
+					if (snap.playlistExpanded) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.20f, 0.20f, 0.96f));
+					if (ImGui::Button(snap.playlistExpanded ? "Hide##cw_pl" : "List##cw_pl", ImVec2(pw - 255 * s, 26 * s)))
 						gCtrl->TogglePlaylistExpanded(nowMs);
 					if (snap.playlistExpanded) ImGui::PopStyleColor();
 
-					// Compact Volume Slider Row
-					ImGui::SetCursorPos(ImVec2(10 * s, 111 * s));
+					// Sleek thin clickable Volume Bar
+					ImGui::SetCursorPos(ImVec2(12 * s, 114 * s));
 					ImGui::Text("VOL %3d%%", snap.config.volume);
-					ImGui::SameLine(0, 6 * s);
-					int vol = snap.config.volume;
-					ImGui::SetNextItemWidth(pw - 92 * s);
-					if (ImGui::SliderInt("##cw_vol", &vol, 0, 100, ""))
-						gCtrl->SetVolumePct(vol, nowMs);
+					float volFrac = static_cast<float>(snap.config.volume) / 100.0f;
+					if (ThinProgressBar("##cw_vol", ImVec2(82 * s, 114 * s), pw - 96 * s, 18 * s, s, volFrac, true))
+						gCtrl->SetVolumePct(static_cast<int>(std::lround(volFrac * 100.0f)), nowMs);
 
-					// Expandable Playlist Drawer (only visible after clicking header / List button)
+					// Expandable Playlist Drawer
 					if (snap.playlistExpanded)
 					{
-						ImGui::SetCursorPosY(138 * s);
+						ImGui::SetCursorPosY(142 * s);
 						ImGui::Separator();
-						// Playlist tabs + Rescan
+						ImGui::SetCursorPosX(10 * s);
 						for (size_t pi = 0; pi < snap.playlists.size(); ++pi)
 						{
 							if (pi > 0) ImGui::SameLine(0, 4 * s);
 							const bool activeTab = (snap.playlists[pi] == snap.activePlaylist);
-							if (activeTab) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.16f, 0.16f, 0.95f));
-							std::string tab = snap.playlists[pi];
-							if (tab.size() > 11) tab = tab.substr(0, 10) + ".";
+							if (activeTab) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.20f, 0.20f, 0.96f));
+							std::string tab = TruncateUtf8(snap.playlists[pi], 11);
 							if (ImGui::SmallButton((tab + "##tab" + std::to_string(pi)).c_str()))
 								gCtrl->SetPlaylistByName(snap.playlists[pi], nowMs);
 							if (activeTab) ImGui::PopStyleColor();
@@ -494,7 +703,7 @@ namespace cw::hud
 						if (ImGui::SmallButton("Rescan##cw_u")) gCtrl->RescanLibrary();
 
 						ImGui::Separator();
-						ImGui::BeginChild("##cw_list", ImVec2(0, 202 * s), false);
+						ImGui::BeginChild("##cw_list", ImVec2(0, 214 * s), false);
 						if (snap.activeIndices.empty())
 						{
 							ImGui::TextWrapped("No songs found.\nDrop .mp3/.flac/.wav/.ogg/.m4a into:\nplugins\\ControlWalkman\\Music\\My_Playlist\\");
@@ -509,10 +718,9 @@ namespace cw::hud
 								const bool isLiked = (snap.likedRelPaths.count(tr.relPathUtf8) > 0);
 								if (ImGui::SmallButton((std::string(isLiked ? "*" : "+") + "##lk" + std::to_string(gi)).c_str()))
 									gCtrl->ToggleLikeGlobal(gi, nowMs);
-								ImGui::SameLine(0, 4 * s);
-								std::string label = std::string(isCur ? "> " : "") + tr.title;
-								if (label.size() > 34) label = label.substr(0, 33) + "..";
-								if (isCur) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.84f, 0.16f, 0.16f, 0.55f));
+								ImGui::SameLine(0, 5 * s);
+								std::string label = std::string(isCur ? "> " : "") + TruncateUtf8(tr.title, 31);
+								if (isCur) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.86f, 0.20f, 0.20f, 0.55f));
 								if (ImGui::Selectable((label + "##tr" + std::to_string(gi)).c_str(), isCur))
 									gCtrl->PlayGlobalTrack(gi, nowMs);
 								if (isCur) ImGui::PopStyleColor();
@@ -520,15 +728,15 @@ namespace cw::hud
 						}
 						ImGui::EndChild();
 
-						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.68f, 0.72f, 1.0f));
-						ImGui::TextUnformatted("H: Min | Shift+H / X: Off | Arrows/WASD: Game");
+						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.72f, 0.78f, 1.0f));
+						ImGui::TextUnformatted("H: Min | X / Shift+H: Off | Arrows/WASD: Game");
 						ImGui::PopStyleColor();
 					}
 				}
 				ImGui::End();
 			}
 
-			ImGui::PopStyleVar(2);
+			ImGui::PopStyleVar(3);
 			ImGui::PopStyleColor(7);
 		}
 
@@ -539,14 +747,23 @@ namespace cw::hud
 			const bool minimized = (gGameHwnd && IsIconic(gGameHwnd));
 			YieldStatus y{};
 			if (gWwise) y = gWwise->PollYield(minimized);
-			else if (minimized) { y.shouldDuck = true; y.reason = YieldReason::PauseMenu; }
+			else if (minimized) { y.shouldDuck = true; y.hideHud = true; y.reason = YieldReason::PauseMenu; }
 
 			bool wantMute = false;
-			gCtrl->Tick(GetTickCount64(), y, wantMute);
-			if (gWwise && wantMute != gLastMutedSent)
+			bool wantSuppressEerie = false;
+			gCtrl->Tick(GetTickCount64(), y, wantMute, wantSuppressEerie);
+			if (gWwise)
 			{
-				gWwise->SetGameMusicMuted(wantMute);
-				gLastMutedSent = wantMute;
+				if (wantMute != gLastMutedSent)
+				{
+					gWwise->SetGameMusicMuted(wantMute);
+					gLastMutedSent = wantMute;
+				}
+				if (wantSuppressEerie != gLastEerieSent)
+				{
+					gWwise->SetEerieAmbientSuppressed(wantSuppressEerie);
+					gLastEerieSent = wantSuppressEerie;
+				}
 			}
 		}
 
@@ -560,6 +777,7 @@ namespace cw::hud
 			io.IniFilename = nullptr;
 			io.LogFilename = nullptr;
 			ImGui::StyleColorsDark();
+			LoadUnicodeFonts(io);
 			ImGui_ImplWin32_Init(hwnd);
 			gOrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(HookWndProc)));
 			gImGuiInit = true;
@@ -601,8 +819,6 @@ namespace cw::hud
 		{
 			if (!gTerminating.load(std::memory_order_acquire) && sc)
 			{
-				// Always attach WndProc + log swapchain format on the FIRST Present() (even while hidden),
-				// so the keyboard 'H' and 'Shift+H' hotkeys work immediately on launch!
 				DXGI_SWAP_CHAIN_DESC sd{};
 				const bool gotDesc = SUCCEEDED(sc->GetDesc(&sd)) && (sd.OutputWindow != nullptr);
 				if (gotDesc && !gImGuiInit)
@@ -619,76 +835,77 @@ namespace cw::hud
 					}
 				}
 				TickFrameLogic();
-				const bool visible = (gCtrl && gCtrl->GetUiMode() != WalkmanUiMode::Off);
+				const auto snap = gCtrl ? gCtrl->GetSnapshot() : WalkmanSnapshot{};
+				const bool visible = (!snap.hiddenByMenu && snap.uiMode != WalkmanUiMode::Off);
+				if (gImGuiInit && !visible)
+					ImGui::GetIO().MouseDrawCursor = false;
+
 				if (visible && gotDesc)
 				{
+					if (gIsDx11)
 					{
-						if (gIsDx11)
+						if (!gD11Dev && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&gD11Dev))))
 						{
-							if (!gD11Dev && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&gD11Dev))))
-							{
-								gD11Dev->GetImmediateContext(&gD11Ctx);
-								ImGui_ImplDX11_Init(gD11Dev, gD11Ctx);
-							}
-							if (gD11Dev && gD11Ctx && D11EnsureRtv(sc))
-							{
-								ImGui_ImplDX11_NewFrame();
-								ImGui_ImplWin32_NewFrame();
-								ImGui::NewFrame();
-								RenderHudUi();
-								ImGui::Render();
-								gD11Ctx->OMSetRenderTargets(1, &gD11Rtv, nullptr);
-								ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-							}
+							gD11Dev->GetImmediateContext(&gD11Ctx);
+							ImGui_ImplDX11_Init(gD11Dev, gD11Ctx);
 						}
-						else
+						if (gD11Dev && gD11Ctx && D11EnsureRtv(sc))
 						{
-							if (!gD12Dev) sc->GetDevice(IID_PPV_ARGS(&gD12Dev));
-							if (gD12Dev && gD12Queue && Dx12EnsureFrameTargets(sc))
+							ImGui_ImplDX11_NewFrame();
+							ImGui_ImplWin32_NewFrame();
+							ImGui::NewFrame();
+							RenderHudUi();
+							ImGui::Render();
+							gD11Ctx->OMSetRenderTargets(1, &gD11Rtv, nullptr);
+							ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+						}
+					}
+					else
+					{
+						if (!gD12Dev) sc->GetDevice(IID_PPV_ARGS(&gD12Dev));
+						if (gD12Dev && gD12Queue && Dx12EnsureFrameTargets(sc))
+						{
+							IDXGISwapChain3* sc3 = nullptr;
+							if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3)
 							{
-								IDXGISwapChain3* sc3 = nullptr;
-								if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3)
+								const UINT idx = sc3->GetCurrentBackBufferIndex();
+								sc3->Release();
+								if (idx < gD12Frames.size())
 								{
-									const UINT idx = sc3->GetCurrentBackBufferIndex();
-									sc3->Release();
-									if (idx < gD12Frames.size())
-									{
-										auto& fr = gD12Frames[idx];
-										ImGui_ImplDX12_NewFrame();
-										ImGui_ImplWin32_NewFrame();
-										ImGui::NewFrame();
-										RenderHudUi();
-										ImGui::Render();
+									auto& fr = gD12Frames[idx];
+									ImGui_ImplDX12_NewFrame();
+									ImGui_ImplWin32_NewFrame();
+									ImGui::NewFrame();
+									RenderHudUi();
+									ImGui::Render();
 
-										// Per-backbuffer fence guard prevents resetting a command allocator still in flight on the GPU.
-										if (gD12Fence && gD12FenceEvent && fr.fenceVal > 0 && gD12Fence->GetCompletedValue() < fr.fenceVal)
-										{
-											gD12Fence->SetEventOnCompletion(fr.fenceVal, gD12FenceEvent);
-											WaitForSingleObject(gD12FenceEvent, 200);
-										}
-										fr.alloc->Reset();
-										gD12CmdList->Reset(fr.alloc, nullptr);
-										D3D12_RESOURCE_BARRIER b{};
-										b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-										b.Transition.pResource = fr.rt;
-										b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-										b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-										b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-										gD12CmdList->ResourceBarrier(1, &b);
-										gD12CmdList->OMSetRenderTargets(1, &fr.rtv, FALSE, nullptr);
-										gD12CmdList->SetDescriptorHeaps(1, &gD12SrvHeap);
-										ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), gD12CmdList);
-										b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-										b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-										gD12CmdList->ResourceBarrier(1, &b);
-										gD12CmdList->Close();
-										ID3D12CommandList* cmdLists[] = { gD12CmdList };
-										gOrigExecCmdLists(gD12Queue, 1, cmdLists);
-										if (gD12Fence)
-										{
-											fr.fenceVal = ++gD12FenceValue;
-											gD12Queue->Signal(gD12Fence, fr.fenceVal);
-										}
+									if (gD12Fence && gD12FenceEvent && fr.fenceVal > 0 && gD12Fence->GetCompletedValue() < fr.fenceVal)
+									{
+										gD12Fence->SetEventOnCompletion(fr.fenceVal, gD12FenceEvent);
+										WaitForSingleObject(gD12FenceEvent, 200);
+									}
+									fr.alloc->Reset();
+									gD12CmdList->Reset(fr.alloc, nullptr);
+									D3D12_RESOURCE_BARRIER b{};
+									b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+									b.Transition.pResource = fr.rt;
+									b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+									b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+									b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+									gD12CmdList->ResourceBarrier(1, &b);
+									gD12CmdList->OMSetRenderTargets(1, &fr.rtv, FALSE, nullptr);
+									gD12CmdList->SetDescriptorHeaps(1, &gD12SrvHeap);
+									ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), gD12CmdList);
+									b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+									b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+									gD12CmdList->ResourceBarrier(1, &b);
+									gD12CmdList->Close();
+									ID3D12CommandList* cmdLists[] = { gD12CmdList };
+									gOrigExecCmdLists(gD12Queue, 1, cmdLists);
+									if (gD12Fence)
+									{
+										fr.fenceVal = ++gD12FenceValue;
+										gD12Queue->Signal(gD12Fence, fr.fenceVal);
 									}
 								}
 							}
@@ -767,26 +984,28 @@ namespace cw::hud
 		gCtrl = ctrl;
 		gWwise = wwise;
 		gStartTimeSec = NowSec();
+		CaptureSelfBounds();
 
-		// Hook RawInput / SetCursorPos for optional pointer mode camera lock
 		HMODULE u32 = GetModuleHandleW(L"user32.dll");
 		if (u32)
 		{
 			void* rawFn = reinterpret_cast<void*>(GetProcAddress(u32, "GetRawInputData"));
 			void* curFn = reinterpret_cast<void*>(GetProcAddress(u32, "SetCursorPos"));
+			void* asyncFn = reinterpret_cast<void*>(GetProcAddress(u32, "GetAsyncKeyState"));
 			if (rawFn && MH_CreateHook(rawFn, reinterpret_cast<void*>(&HookGetRawInputData), reinterpret_cast<void**>(&gOrigRawInput)) == MH_OK)
 				MH_EnableHook(rawFn);
 			if (curFn && MH_CreateHook(curFn, reinterpret_cast<void*>(&HookSetCursorPos), reinterpret_cast<void**>(&gOrigSetCursorPos)) == MH_OK)
 				MH_EnableHook(curFn);
+			if (asyncFn && MH_CreateHook(asyncFn, reinterpret_cast<void*>(&HookGetAsyncKeyState), reinterpret_cast<void**>(&gOrigGetAsyncKeyState)) == MH_OK)
+				MH_EnableHook(asyncFn);
 		}
 
-		// Wait briefly for game's graphics module before creating dummy swapchain
 		const wchar_t* waitMod = isDx11 ? L"d3d11.dll" : L"d3d12.dll";
 		for (int i = 0; i < 60 && !GetModuleHandleW(waitMod); ++i) Sleep(250);
 
 		const bool ok = isDx11 ? HookDx11Vtables() : HookDx12Vtables();
 		gReady.store(ok, std::memory_order_release);
-		log::Info("HUD overlay hook (%s): %s", isDx11 ? "DX11" : "DX12", ok ? "READY" : "FAILED");
+		log::Info("HUD overlay hook (%s, click-isolated): %s", isDx11 ? "DX11" : "DX12", ok ? "READY" : "FAILED");
 		return ok;
 	}
 

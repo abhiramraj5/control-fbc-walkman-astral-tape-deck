@@ -54,7 +54,7 @@ namespace cw
 		}
 		c.toggleKeyVk = ReadVk(iniPath, L"ToggleKeyVk", 0x48);
 		c.stopKeyVk = ReadVk(iniPath, L"StopKeyVk", 0x58);
-		c.volume = std::clamp<int>(GetPrivateProfileIntW(L"Walkman", L"Volume", 75, iniPath.c_str()), 0, 100);
+		c.volume = std::clamp<int>(GetPrivateProfileIntW(L"Walkman", L"Volume", 60, iniPath.c_str()), 0, 100);
 		c.shuffle = GetPrivateProfileIntW(L"Walkman", L"Shuffle", 1, iniPath.c_str()) != 0;
 		int rep = GetPrivateProfileIntW(L"Walkman", L"RepeatMode", 0, iniPath.c_str());
 		c.repeat = (rep >= 0 && rep <= 2) ? static_cast<RepeatMode>(rep) : RepeatMode::All;
@@ -64,6 +64,7 @@ namespace cw
 		c.gamepadCombo = GetPrivateProfileIntW(L"Walkman", L"GamepadCombo", 1, iniPath.c_str()) != 0;
 		c.enableHeadphoneAnim = GetPrivateProfileIntW(L"Walkman", L"EnableHeadphoneAnim", 0, iniPath.c_str()) != 0;
 		c.muteAmbientGameMusic = GetPrivateProfileIntW(L"Walkman", L"MuteAmbientGameMusic", 1, iniPath.c_str()) != 0;
+		c.suppressEerieAmbient = GetPrivateProfileIntW(L"Walkman", L"SuppressEerieAmbient", 1, iniPath.c_str()) != 0;
 
 		wchar_t buf[128]{};
 		GetPrivateProfileStringW(L"Walkman", L"AutoMinimizeSec", L"4.0", buf, 128, iniPath.c_str());
@@ -88,7 +89,7 @@ namespace cw
 	{
 		char buf[1024]{};
 		int n = std::snprintf(buf, sizeof(buf),
-			"; ControlWalkman v0.3.0 configuration (razzprime23, MIT License)\r\n"
+			"; ControlWalkman v0.3.1 configuration (razzprime23, MIT License)\r\n"
 			"; Drop your own .mp3/.flac/.wav/.ogg/.m4a songs into plugins\\ControlWalkman\\Music\\<Playlist>\\\r\n"
 			"[Walkman]\r\n"
 			"; Virtual-key hex codes (default 0x48 = H, 0x58 = X; F and F1-F12 are reserved/blocked)\r\n"
@@ -108,6 +109,7 @@ namespace cw
 			"; Phase 2 experimental headphone clip probe (0 = safe click SFX + telemetry only)\r\n"
 			"EnableHeadphoneAnim=%d\r\n"
 			"MuteAmbientGameMusic=%d\r\n"
+			"SuppressEerieAmbient=%d\r\n"
 			"OverlayScale=%.2f\r\n"
 			"LastPlaylist=%s\r\n",
 			c.toggleKeyVk, c.stopKeyVk,
@@ -121,6 +123,7 @@ namespace cw
 			c.gamepadCombo ? 1 : 0,
 			c.enableHeadphoneAnim ? 1 : 0,
 			c.muteAmbientGameMusic ? 1 : 0,
+			c.suppressEerieAmbient ? 1 : 0,
 			std::clamp(static_cast<double>(c.overlayScale), 0.75, 1.75),
 			c.lastPlaylist.empty() ? "All" : c.lastPlaylist.c_str());
 		if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return false;

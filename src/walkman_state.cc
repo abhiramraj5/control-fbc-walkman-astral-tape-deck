@@ -109,15 +109,23 @@ namespace cw
 		log::Info("Playing [%s]: %s", mActivePlaylist.c_str(), mLib.tracks[mCurrentGlobalIdx].title.c_str());
 	}
 
-	void WalkmanController::Tick(uint64_t nowMs, YieldStatus yield, bool& outShouldMuteAmbientMusic)
+	void WalkmanController::Tick(uint64_t nowMs, YieldStatus yield, bool& outShouldMuteAmbientMusic, bool& outSuppressEerieAmbient)
 	{
 		outShouldMuteAmbientMusic = false;
+		outSuppressEerieAmbient = false;
 		bool wantNext = false;
 		{
 			std::lock_guard<std::mutex> lk(mMutex);
 			mYieldedFull = yield.shouldYieldFull;
 			mDucked = yield.shouldDuck;
+			mHiddenByMenu = yield.hideHud;
 			mYieldReason = yield.reason;
+			// Never hijack pointer/clicks while on Main Menu, Options, Pause, or Loading screens!
+			if (yield.hideHud)
+			{
+				mPointerMode.store(false, std::memory_order_release);
+				mPlaylistExpanded.store(false, std::memory_order_release);
+			}
 
 			if (mAudio)
 			{
@@ -158,6 +166,7 @@ namespace cw
 				const auto snap = mAudio->GetSnapshot();
 				const bool activelyPlaying = snap.hasTrack && !snap.pausedByUser && !yield.shouldYieldFull;
 				outShouldMuteAmbientMusic = mCfg.muteAmbientGameMusic && activelyPlaying;
+				outSuppressEerieAmbient = mCfg.suppressEerieAmbient && activelyPlaying && !yield.shouldDuck;
 
 				if (snap.hasTrack && !snap.pausedByUser && !yield.shouldYieldFull &&
 					mUiMode.load() == static_cast<int>(WalkmanUiMode::PickerOpen) &&
@@ -287,6 +296,7 @@ namespace cw
 		mAudio->PlayTrack(mLib.tracks[idx]);
 		if (mCfg.clickSfx) mAudio->PlayClickSfx(true);
 		MarkInteractionLocked(nowMs);
+		log::Info("Playing [%s]: %s", mActivePlaylist.c_str(), mLib.tracks[idx].title.c_str());
 	}
 
 	void WalkmanController::TogglePlayPause(uint64_t nowMs)
@@ -438,6 +448,7 @@ namespace cw
 		s.selectedRow = mSelectedRow;
 		s.yieldedFull = mYieldedFull;
 		s.ducked = mDucked;
+		s.hiddenByMenu = mHiddenByMenu;
 		s.yieldReason = mYieldReason;
 		if (mAudio) s.playback = mAudio->GetSnapshot();
 		s.hasTrack = s.playback.hasTrack;

@@ -302,37 +302,60 @@ namespace cw
 						: (self->userVolume.load(std::memory_order_relaxed) *
 						   (self->ducked.load(std::memory_order_relaxed) ? self->duckScale.load(std::memory_order_relaxed) : 1.0f));
 					const float alpha = isPaused ? 0.00022f : 0.0012f;
+					const bool showEq = !isPaused && !self->ducked.load(std::memory_order_relaxed);
 
 					float sumSq = 0.0f, lp1 = 0.0f, lp2 = 0.0f, hpAcc = 0.0f;
+					auto softLimit = [](float x) -> float {
+						const float kKnee = 0.86f;
+						const float kHead = 0.14f;
+						const float ax = std::fabs(x);
+						if (ax <= kKnee) return x;
+						const float lim = kKnee + kHead * std::tanh((ax - kKnee) / kHead);
+						return (x >= 0.0f) ? lim : -lim;
+					};
 					for (ma_uint32 i = 0; i < frameCount; ++i)
 					{
 						if (isPaused) self->smoothedGain *= (1.0f - alpha);
 						else self->smoothedGain += (targetGain - self->smoothedGain) * alpha;
-						float l = out[i * 2 + 0] * self->smoothedGain;
-						float r = out[i * 2 + 1] * self->smoothedGain;
-						out[i * 2 + 0] = l;
-						out[i * 2 + 1] = r;
-						float m = 0.5f * (l + r);
-						sumSq += m * m;
-						lp1 += (m - lp1) * 0.025f;
-						lp2 += (m - lp2) * 0.14f;
-						hpAcc += std::fabs(m - lp2);
+						const float rawL = out[i * 2 + 0];
+						const float rawR = out[i * 2 + 1];
+						// Measure EQ from pre-volume PCM so bars bounce lively even at 10-20% volume!
+						if (showEq)
+						{
+							const float mPre = 0.5f * (rawL + rawR);
+							sumSq += mPre * mPre;
+							lp1 += (mPre - lp1) * 0.025f;
+							lp2 += (mPre - lp2) * 0.14f;
+							hpAcc += std::fabs(mPre - lp2);
+						}
+						out[i * 2 + 0] = softLimit(rawL * self->smoothedGain);
+						out[i * 2 + 1] = softLimit(rawR * self->smoothedGain);
 					}
 					if (isPaused && self->smoothedGain <= 0.0005f) self->smoothedGain = 0.0f;
 
-					const float rms = std::sqrt(sumSq / std::max<ma_uint32>(1, frameCount));
-					const float targets[5] = {
-						std::min(1.0f, std::fabs(lp1) * 4.5f),
-						std::min(1.0f, rms * 2.8f),
-						std::min(1.0f, std::fabs(lp2 - lp1) * 5.0f),
-						std::min(1.0f, (hpAcc / std::max<ma_uint32>(1, frameCount)) * 4.8f),
-						std::min(1.0f, rms * 2.2f + (hpAcc / std::max<ma_uint32>(1, frameCount)) * 2.0f)
-					};
-					for (int b = 0; b < 5; ++b)
+					if (showEq)
 					{
-						float prev = self->eqBars[b].load(std::memory_order_relaxed);
-						float next = prev * 0.72f + targets[b] * 0.28f;
-						self->eqBars[b].store(next, std::memory_order_relaxed);
+						const float invN = 1.0f / static_cast<float>(std::max<ma_uint32>(1, frameCount));
+						const float rms = std::sqrt(sumSq * invN);
+						const float hi = hpAcc * invN;
+						const float targets[5] = {
+							std::min(1.0f, std::fabs(lp1) * 5.2f + rms * 0.4f),
+							std::min(1.0f, rms * 2.9f),
+							std::min(1.0f, std::fabs(lp2 - lp1) * 5.5f + rms * 0.5f),
+							std::min(1.0f, hi * 4.8f),
+							std::min(1.0f, rms * 2.1f + hi * 2.4f)
+						};
+						for (int b = 0; b < 5; ++b)
+						{
+							float prev = self->eqBars[b].load(std::memory_order_relaxed);
+							float next = prev * 0.68f + targets[b] * 0.32f;
+							self->eqBars[b].store(next, std::memory_order_relaxed);
+						}
+					}
+					else
+					{
+						for (int b = 0; b < 5; ++b)
+							self->eqBars[b].store(self->eqBars[b].load(std::memory_order_relaxed) * 0.78f, std::memory_order_relaxed);
 					}
 				}
 				else

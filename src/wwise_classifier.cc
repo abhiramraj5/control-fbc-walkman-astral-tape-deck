@@ -34,11 +34,14 @@ namespace cw
 		// 1. PROTECTED: Ashtray Maze (Take Control), SHUM 2, DLC music arenas, menu themes, story cinematics.
 		const bool isProtected =
 			Contains(s, "research_maze") ||
-			Contains(s, "mus_maze_") ||
+			Contains(s, "mus_maze") ||
 			Contains(s, "m09_maze_open") ||
+			Contains(s, "ashtray_maze") ||
 			Contains(s, "takecontrol") ||
 			Contains(s, "take_control") ||
 			Contains(s, "jallujuna") ||
+			Contains(s, "arcade_shum") ||
+			Contains(s, "shum_") ||
 			Contains(s, "play_menu_music_") ||
 			Contains(s, "stop_menu_music_") ||
 			Contains(s, "play_mus_menu") ||
@@ -50,12 +53,13 @@ namespace cw
 			Contains(s, "isolation_lift_music") ||
 			Contains(s, "track04_music_applause") ||
 			Contains(s, "awe_arcade_begin_transition") ||
-			Contains(s, "awe_arcade_enter");
+			Contains(s, "awe_arcade_enter") ||
+			Contains(s, "awe_arcade_death");
 		if (isProtected)
 		{
-			if (isStop || isPause || Contains(s, "reset") || Contains(s, "death"))
+			if (isStop || isPause || Contains(s, "reset") || Contains(s, "death") || Contains(s, "_end"))
 				return WwiseEventClass::ProtectedStop;
-			if (isPlay || isResume)
+			if (isPlay || isResume || Contains(s, "begin_transition") || Contains(s, "enter"))
 				return WwiseEventClass::ProtectedStart;
 		}
 
@@ -89,6 +93,39 @@ namespace cw
 		if (isAmbient)
 		{
 			return isStop ? WwiseEventClass::AmbientMusicStop : WwiseEventClass::AmbientMusicStart;
+		}
+
+		// 4. EERIE / HORROR AMBIENT LOOPS (reversibly paused while custom music plays; gunfire/footsteps/voice untouched!).
+		const bool isEerie =
+			Contains(s, "hiss_presence_loop") ||
+			Contains(s, "hiss_presence_spawner") ||
+			Contains(s, "control_point_hiss_") ||
+			Contains(s, "abstract_drone_dark") ||
+			Contains(s, "abstract_drone_low") ||
+			Contains(s, "abstract_bass_drone") ||
+			Contains(s, "hedron_dark_drone") ||
+			Contains(s, "dylan_pyramid_drone") ||
+			Contains(s, "oop_effect_drone") ||
+			Contains(s, "oop_area_effect_drone") ||
+			Contains(s, "oop_area_effect_low_rumble") ||
+			Contains(s, "oop_area_effect_voices") ||
+			Contains(s, "compel_drone") ||
+			Contains(s, "evade_effect_drone") ||
+			Contains(s, "catroom_the_chanting") ||
+			Contains(s, "hiss_barrier_proximity_screaming") ||
+			Contains(s, "hiss_barrier_base_loop") ||
+			Contains(s, "hiss_riser") ||
+			Contains(s, "hiss_stinger") ||
+			Contains(s, "abstract_hiss_short") ||
+			Contains(s, "trench_presence_") ||
+			Contains(s, "astral_plane_scream") ||
+			Contains(s, "manic_laughter") ||
+			Contains(s, "motel_tv_static_loop") ||
+			Contains(s, "motel_creaks");
+		if (isEerie)
+		{
+			if (isStop || isPause) return WwiseEventClass::EerieAmbientStop;
+			if (isPlay || isResume) return WwiseEventClass::EerieAmbientStart;
 		}
 
 		return WwiseEventClass::OtherSfx;
@@ -149,7 +186,7 @@ namespace cw
 		mDialogueActive = false;
 	}
 
-	YieldStatus WwiseYieldTracker::Evaluate(uint64_t nowMs, bool gamePaused) const
+	YieldStatus WwiseYieldTracker::Evaluate(uint64_t nowMs, bool gamePaused, bool inMenuOrLoading) const
 	{
 		// Safety decay guards so a missed stop_* event across sector loads never freezes custom music permanently.
 		const bool menuLive = (mMenuActive > 0) && (nowMs - mLastMenuMs < 600000ull);
@@ -157,11 +194,13 @@ namespace cw
 		const bool diegLive = (mDiegeticActive > 0) && (nowMs - mLastDiegeticMs < 240000ull);
 		const bool dlgLive = mDialogueActive && (nowMs - mLastDialogueMs < 180000ull);
 
-		if (protLive) return { true, true, YieldReason::AshtrayMazeOrProtected };
-		if (menuLive) return { true, true, YieldReason::MainMenuOrCinematic };
-		if (dlgLive)  return { false, true, YieldReason::DialogueOrVoice };
-		if (diegLive) return { false, true, YieldReason::DiegeticRadioOrProjector };
-		if (gamePaused) return { false, true, YieldReason::PauseMenu };
-		return { false, false, YieldReason::None };
+		// In-game only: Main Menu, Options, Pause, and Loading screens hide HUD and yield cleanly.
+		if (inMenuOrLoading) return { true, true, true, YieldReason::MainMenuOrCinematic };
+		if (protLive) return { true, true, false, YieldReason::AshtrayMazeOrProtected };
+		if (menuLive) return { true, true, true, YieldReason::MainMenuOrCinematic };
+		if (dlgLive)  return { false, true, false, YieldReason::DialogueOrVoice };
+		if (diegLive) return { false, true, false, YieldReason::DiegeticRadioOrProjector };
+		if (gamePaused) return { false, true, false, YieldReason::PauseMenu };
+		return { false, false, false, YieldReason::None };
 	}
 }
