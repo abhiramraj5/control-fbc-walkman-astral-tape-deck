@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.4.3 ready! In-game only: AkTransform 3D distance + levitate-grunt filter + CJK/marquee + Stage 2B-1 discovery active; Shift+H / [X] to stop.");
+		cw::log::Info("ControlWalkman v0.5.0 ready! Exclusive SHUM 1/2 (except Ashtray Maze) + Jukebox; SFX-safe presets (Quiet/Balanced/Loud); F-hold opens 'Select your own song'.");
 		return 0;
 	}
 }

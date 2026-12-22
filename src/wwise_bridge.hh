@@ -1,7 +1,7 @@
 #pragma once
 
 #include "wwise_classifier.hh"
-#include <cstdint>
+#include <vector>
 
 namespace cw
 {
@@ -12,14 +12,12 @@ namespace cw
 		void Shutdown(bool processTerminating = false);
 
 		void SetGameMusicMuted(bool mute);
-		void SetEerieAmbientSuppressed(bool suppress);
 		bool IsReady() const { return mReady; }
-		bool IsDialogueActive() const;
-		YieldStatus PollYield(bool gamePaused);
+		void DrainMatchEvents(std::vector<MatchEvent>& out);
+		YieldStatus PollYield(bool windowMinimized);
 
 	private:
 		bool mReady = false;
 		bool mMutedState = false;
-		bool mEerieSuppressed = false;
 	};
 }

@@ -245,6 +245,7 @@ namespace cw
 		enum class CmdType { None, Play, Stop, Seek };
 		CmdType pendingCmd = CmdType::None;
 		TrackInfo pendingTrack;
+		float pendingFadeInSec = 0.0f;
 		double pendingSeek = 0.0;
 
 		std::mutex stateMutex;
@@ -258,18 +259,27 @@ namespace cw
 		std::atomic<double> seekBaseSec{ 0.0 };
 		std::atomic<bool> streamActive{ false };
 
-		std::atomic<float> userVolume{ 0.58f };
-		std::atomic<float> maxOutputGain{ 0.90f };
+		// Balanced 55% preset default (~-12.1 dB with 0.75 headroom cap)
+		std::atomic<float> userVolume{ 0.331f };
+		std::atomic<float> maxOutputGain{ 0.75f };
 		std::atomic<bool> ducked{ false };
-		std::atomic<float> duckScale{ 0.0f };
-		float smoothedGain = 0.58f;
+		std::atomic<float> duckScale{ 1.0f };
+		float smoothedGain = 0.0f;
+
+		// Smooth match fade-in / fade-out linear envelope (audio-thread owned)
+		std::atomic<float> reqFadeInSec{ 0.0f };
+		std::atomic<bool> pendingResetFadeIn{ false };
+		std::atomic<float> reqFadeOutSec{ 0.0f };
+		std::atomic<bool> fadingOut{ false };
+		float envGain = 1.0f;
+		float fadeStep = 0.0f;
 
 		// Short synthesized Walkman mechanical cassette click overlay
 		std::atomic<uint32_t> clickRemain{ 0 };
 		std::atomic<bool> clickOpening{ true };
 		uint32_t clickTotal = 1920; // 40 ms @ 48 kHz
 
-		// Live 5-band pseudo-FFT envelope (zero heavy heap/FFT cost on audio thread)
+		// Live 5-band pseudo-FFT envelope (zero heap/FFT cost on audio thread)
 		std::array<std::atomic<float>, 5> eqBars{};
 
 		static void DataCallback(ma_device* dev, void* output, const void*, ma_uint32 frameCount)
@@ -286,6 +296,29 @@ namespace cw
 					std::lock_guard<std::mutex> lk(self->stateMutex);
 					isPaused = self->pausedByUser || self->pausedByGame;
 				}
+				if (self->pendingResetFadeIn.exchange(false, std::memory_order_acq_rel))
+				{
+					const float fi = self->reqFadeInSec.load(std::memory_order_acquire);
+					self->fadingOut.store(false, std::memory_order_release);
+					if (fi > 0.01f)
+					{
+						self->envGain = 0.0f;
+						self->fadeStep = 1.0f / (fi * static_cast<float>(kOutSampleRate));
+						self->smoothedGain = 0.0f;
+					}
+					else
+					{
+						self->envGain = 1.0f;
+						self->fadeStep = 0.0f;
+					}
+				}
+				const float fo = self->reqFadeOutSec.exchange(0.0f, std::memory_order_acq_rel);
+				if (fo > 0.01f)
+				{
+					self->fadingOut.store(true, std::memory_order_release);
+					self->fadeStep = -1.0f / (fo * static_cast<float>(kOutSampleRate));
+				}
+
 				if (!(isPaused && self->smoothedGain <= 0.0005f))
 				{
 					ma_uint32 remain = frameCount, offset = 0;
@@ -299,30 +332,48 @@ namespace cw
 					}
 					self->playedOutFrames.fetch_add(offset, std::memory_order_relaxed);
 
-					const float targetGain = isPaused ? 0.0f
+					const float dScaleNow = self->ducked.load(std::memory_order_relaxed) ? self->duckScale.load(std::memory_order_relaxed) : 1.0f;
+					const float baseGain = isPaused ? 0.0f
 						: (self->userVolume.load(std::memory_order_relaxed) *
 						   self->maxOutputGain.load(std::memory_order_relaxed) *
-						   (self->ducked.load(std::memory_order_relaxed) ? self->duckScale.load(std::memory_order_relaxed) : 1.0f));
-					const float alpha = isPaused ? 0.00022f : 0.0012f;
-					const float dScaleNow = self->ducked.load(std::memory_order_relaxed) ? self->duckScale.load(std::memory_order_relaxed) : 1.0f;
-					const bool showEq = !isPaused && dScaleNow > 0.08f;
+						   dScaleNow);
+					const float alpha = isPaused ? 0.0003f : 0.0016f;
+					const bool showEq = !isPaused && dScaleNow > 0.08f && !self->fadingOut.load(std::memory_order_relaxed);
 
 					float sumSq = 0.0f, lp1 = 0.0f, lp2 = 0.0f, hpAcc = 0.0f;
 					auto softLimit = [](float x) -> float {
-						const float kKnee = 0.86f;
-						const float kHead = 0.14f;
+						const float kKnee = 0.84f;
+						const float kHead = 0.16f;
 						const float ax = std::fabs(x);
 						if (ax <= kKnee) return x;
 						const float lim = kKnee + kHead * std::tanh((ax - kKnee) / kHead);
 						return (x >= 0.0f) ? lim : -lim;
 					};
+					bool finishedFadeOut = false;
 					for (ma_uint32 i = 0; i < frameCount; ++i)
 					{
+						if (!isPaused && self->fadeStep != 0.0f)
+						{
+							self->envGain += self->fadeStep;
+							if (self->fadeStep > 0.0f && self->envGain >= 1.0f)
+							{
+								self->envGain = 1.0f;
+								self->fadeStep = 0.0f;
+							}
+							else if (self->fadeStep < 0.0f && self->envGain <= 0.0f)
+							{
+								self->envGain = 0.0f;
+								self->fadeStep = 0.0f;
+								finishedFadeOut = true;
+							}
+						}
+						// Equal-power-like squared curve for silky fade-in/out!
+						const float curvedEnv = self->envGain * self->envGain;
+						const float targetGain = baseGain * curvedEnv;
 						if (isPaused) self->smoothedGain *= (1.0f - alpha);
 						else self->smoothedGain += (targetGain - self->smoothedGain) * alpha;
 						const float rawL = out[i * 2 + 0];
 						const float rawR = out[i * 2 + 1];
-						// Measure EQ from pre-volume PCM so bars bounce lively even at 10-20% volume!
 						if (showEq)
 						{
 							const float mPre = 0.5f * (rawL + rawR);
@@ -335,6 +386,14 @@ namespace cw
 						out[i * 2 + 1] = softLimit(rawR * self->smoothedGain);
 					}
 					if (isPaused && self->smoothedGain <= 0.0005f) self->smoothedGain = 0.0f;
+					if (finishedFadeOut)
+					{
+						self->smoothedGain = 0.0f;
+						self->fadingOut.store(false, std::memory_order_release);
+						std::lock_guard<std::mutex> lk(self->cmdMutex);
+						self->pendingCmd = CmdType::Stop;
+						self->cmdCv.notify_one();
+					}
 
 					if (showEq)
 					{
@@ -351,8 +410,7 @@ namespace cw
 						for (int b = 0; b < 5; ++b)
 						{
 							float prev = self->eqBars[b].load(std::memory_order_relaxed);
-							float next = prev * 0.68f + targets[b] * 0.32f;
-							self->eqBars[b].store(next, std::memory_order_relaxed);
+							self->eqBars[b].store(prev * 0.68f + targets[b] * 0.32f, std::memory_order_relaxed);
 						}
 					}
 					else
@@ -372,13 +430,13 @@ namespace cw
 				for (int b = 0; b < 5; ++b) self->eqBars[b].store(0.0f, std::memory_order_relaxed);
 			}
 
-			// Mix tiny mechanical Walkman cassette latch click (zero copyright audio files).
+			// Mix short mechanical Walkman cassette latch click (zero copyright audio files).
 			uint32_t ck = self->clickRemain.load(std::memory_order_relaxed);
 			if (ck > 0)
 			{
 				const bool opening = self->clickOpening.load(std::memory_order_relaxed);
 				const float freq = opening ? 920.0f : 560.0f;
-				const float clickVol = 0.14f;
+				const float clickVol = 0.12f;
 				for (ma_uint32 i = 0; i < frameCount && ck > 0; ++i, --ck)
 				{
 					const float t = static_cast<float>(self->clickTotal - ck) / static_cast<float>(kOutSampleRate);
@@ -403,6 +461,7 @@ namespace cw
 			{
 				CmdType cmd = CmdType::None;
 				TrackInfo nextTrack;
+				float nextFadeIn = 0.0f;
 				double seekTarget = 0.0;
 				{
 					std::unique_lock<std::mutex> lk(cmdMutex);
@@ -410,15 +469,15 @@ namespace cw
 						cmdCv.wait_for(lk, std::chrono::milliseconds(15));
 					cmd = pendingCmd;
 					pendingCmd = CmdType::None;
-					if (cmd == CmdType::Play) nextTrack = pendingTrack;
+					if (cmd == CmdType::Play) { nextTrack = pendingTrack; nextFadeIn = pendingFadeInSec; }
 					if (cmd == CmdType::Seek) seekTarget = pendingSeek;
 				}
 				if (quit.load()) break;
 
 				if (cmd == CmdType::Stop)
 				{
-					streamActive.store(false); dec.Close(); ma_pcm_rb_reset(&rb);
-					std::lock_guard<std::mutex> lk(stateMutex); hasTrack = false; continue;
+					streamActive.store(false); fadingOut.store(false); dec.Close(); ma_pcm_rb_reset(&rb);
+					std::lock_guard<std::mutex> lk(stateMutex); hasTrack = false; pausedByUser = false; continue;
 				}
 				if (cmd == CmdType::Play)
 				{
@@ -426,6 +485,9 @@ namespace cw
 					if (dec.Open(nextTrack))
 					{
 						playedOutFrames.store(0); seekBaseSec.store(0.0);
+						reqFadeInSec.store(nextFadeIn, std::memory_order_release);
+						reqFadeOutSec.store(0.0f, std::memory_order_release);
+						pendingResetFadeIn.store(true, std::memory_order_release);
 						{
 							std::lock_guard<std::mutex> lk(stateMutex);
 							currentTrack = nextTrack; hasTrack = true; pausedByUser = false; finishedNatural = false; ++trackCounter;
@@ -434,7 +496,7 @@ namespace cw
 					}
 					else
 					{
-						log::Warn("Failed to open track: %s", nextTrack.filenameUtf8.c_str());
+						log::Warn("Failed to open track format=%d", static_cast<int>(nextTrack.format));
 						std::lock_guard<std::mutex> lk(stateMutex); finishedNatural = true;
 					}
 				}
@@ -504,7 +566,7 @@ namespace cw
 		}
 		m->deviceInit = true; ma_device_start(&m->device);
 		m->quit.store(false); m->worker = std::thread(&Impl::WorkerMain, m);
-		log::Info("AudioEngine initialized (48kHz stereo WASAPI lock-free streamer)");
+		log::Info("AudioEngine initialized (48kHz stereo WASAPI, fade-in/out envelope, SFX headroom active)");
 		return true;
 	}
 
@@ -525,15 +587,27 @@ namespace cw
 		if (m->rbInit) { ma_pcm_rb_uninit(&m->rb); m->rbInit = false; }
 	}
 
-	bool AudioEngine::PlayTrack(const TrackInfo& track)
+	bool AudioEngine::PlayTrack(const TrackInfo& track, float fadeInSec)
 	{
-		{ std::lock_guard<std::mutex> lk(m->cmdMutex); m->pendingCmd = Impl::CmdType::Play; m->pendingTrack = track; }
+		{
+			std::lock_guard<std::mutex> lk(m->cmdMutex);
+			m->pendingCmd = Impl::CmdType::Play;
+			m->pendingTrack = track;
+			m->pendingFadeInSec = std::clamp(fadeInSec, 0.0f, 5.0f);
+		}
 		m->cmdCv.notify_one(); return true;
 	}
 	void AudioEngine::Stop()
 	{
+		m->reqFadeOutSec.store(0.0f, std::memory_order_release);
+		m->fadingOut.store(false, std::memory_order_release);
 		{ std::lock_guard<std::mutex> lk(m->cmdMutex); m->pendingCmd = Impl::CmdType::Stop; }
 		m->cmdCv.notify_one();
+	}
+	void AudioEngine::FadeOutAndStop(float fadeOutSec)
+	{
+		if (!m->streamActive.load(std::memory_order_acquire)) { Stop(); return; }
+		m->reqFadeOutSec.store(std::clamp(fadeOutSec, 0.1f, 5.0f), std::memory_order_release);
 	}
 	void AudioEngine::SetUserPaused(bool paused) { std::lock_guard<std::mutex> lk(m->stateMutex); m->pausedByUser = paused; }
 	void AudioEngine::ToggleUserPaused() { std::lock_guard<std::mutex> lk(m->stateMutex); if (m->hasTrack) m->pausedByUser = !m->pausedByUser; }
@@ -546,7 +620,7 @@ namespace cw
 	}
 	void AudioEngine::SetMaxOutputGain(float cap01)
 	{
-		m->maxOutputGain.store(std::clamp(cap01, 0.50f, 1.00f), std::memory_order_release);
+		m->maxOutputGain.store(std::clamp(cap01, 0.40f, 0.90f), std::memory_order_release);
 	}
 	void AudioEngine::SetDucking(bool duck, float scale01) { m->duckScale.store(std::clamp(scale01, 0.0f, 1.0f)); m->ducked.store(duck); }
 	void AudioEngine::PlayClickSfx(bool opening) { m->clickOpening.store(opening, std::memory_order_relaxed); m->clickRemain.store(m->clickTotal, std::memory_order_release); }
@@ -556,6 +630,7 @@ namespace cw
 		PlaybackSnapshot s;
 		std::lock_guard<std::mutex> lk(m->stateMutex);
 		s.hasTrack = m->hasTrack; s.pausedByUser = m->pausedByUser; s.pausedByGame = m->pausedByGame;
+		s.fadingOut = m->fadingOut.load(std::memory_order_relaxed);
 		s.finishedNaturally = m->finishedNatural;
 		s.isPlaying = m->hasTrack && !m->pausedByUser && !m->pausedByGame && m->streamActive.load();
 		s.currentTrack = m->currentTrack; s.durationSec = m->currentTrack.durationSec;

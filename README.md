@@ -1,26 +1,30 @@
-# ControlWalkman (`v0.3.0`) — Optional Custom Music Player for *Control*
+# ControlWalkman (`v0.5.0`) — Exclusive `SHÜM 1` + `SHÜM 2` + `Jukebox` Match Music Mod
 
 **Author:** `razzprime23` | **License:** MIT | **Target:** *Control* & *Control Ultimate Edition* (`v1.30+` / Build `0.0.518.2177`, DX12 + DX11)
 
-A lightweight, zero-binary-tampering, **100% Steam Achievements safe** custom music player plugin (`ControlWalkman.asi`) inspired by *Sleeping Dogs*' `PhoneMusicPlayer.asi`, designed specifically for *Control*:
+A lightweight, **100% Steam Achievements safe** custom music player plugin (`ControlWalkman.asi`) built exclusively for **`SHÜM 1`**, **`SHÜM 2`** (all arcade modes **except *Ashtray Maze***), and **`Jukebox` (Expeditions)**:
 
-* **Music Only (Never SFX):** Calls `AK::SoundEngine::MuteBackgroundMusic` only while your custom music is actively playing (gunfire, footsteps, combat, and voices stay 100% untouched).
-* **Protects *Ashtray Maze (`Take Control`)* & *SHÜM 2*:** Automatically yields custom audio whenever `play_mus_research_maze`, `mus_maze_speed_*`, `dlc02_takecontrol`, `jallujuna`, menu themes, or story cinematics trigger.
-* **Auto-Ducks Around Radios, Records, Projectors & Voices (`F`):** Hooks `snd_rmdwin10_f.dll`'s `PostEvent` + `DialogueManager` to smoothly mute/fade around all 13 `play_mus_diegetic_*` tracks, motel radios, film projectors, Hotline calls, audio logs, and NPC dialogue.
-* **Top-Right Clickable Music Player + Expandable Playlist:** Press **`H`** (default; configurable, `F` & `F1–F12` blocked) or **`LB + D-Pad Left`** to open the compact **top-right** FBC Music Player card (visible cursor ready immediately; **Arrow keys, `WASD`, `Space`, `R`, `C`, `F` stay 100% untouched for *Control***!). **Click the player header or `List` button** to expand the playlist drawer underneath. Press **`—`** / **`H`** to minimize (releases cursor to gameplay), or **`[X]`** / **`Shift+H`** to stop & close.
-* **Zero Copyrighted Music Bundled:** Drop your own `.mp3`, `.flac`, `.wav`, `.ogg`, or `.m4a` files into `plugins\ControlWalkman\Music\<YourPlaylist>\`.
-* **Phase 2 Headphone Animation Status:** Stage 2A read-only observer (`coregame::AnimationSystemComponent::getMixer`) logs live `Mixer*` & `puppet` export addresses safely when `EnableHeadphoneAnim=1` (zero memory writes, zero crash risk) to unlock Stage 2B's `andro_m09_use/take_off_walkman_stand.binanimclip` + `ahti_headset.binfbx` clip hook. Falls back cleanly to a synthesized mechanical Walkman click SFX.
+* **Exclusive `F`-Hold Trigger:** Hold **`F`** on **`SHÜM 1`**, **`SHÜM 2`**, or **`Jukebox`** → the top-right glass card opens asking **`"Select your own song"`** (plus a one-click **`Native`** button to keep vanilla music for that round!). Free-roam stays completely silent and untouched.
+* ***Ashtray Maze (`Take Control`)* 100% Untouched:** Double-locked via `play_mus_diegetic_dlc02_takecontrol_001` + `play_mus_research_maze` / `mus_maze_*`. Cancels armed tracks immediately and never mutes native *Take Control* (`YIELDED: MAZE`).
+* **Smooth Intro-to-Song Fade-In:** In `SHÜM 1`/`SHÜM 2`, your song waits **`3.0 s`** (`ArcadeIntroDelaySec`) until the arcade intro music finishes, then fades in smoothly over **`1.5 s`**. In `Jukebox` (Expeditions), it waits until the loading screen clears, then fades in over **`1.5 s`**. Match end / death / quit fades out over **`1.2 s`**.
+* **Crystal-Clear Combat SFX (No Slider!):** Three recommended SFX-safe presets backed by `MaxOutputGain=0.75` headroom cap so *dodge, shield, evade, levitate, pickup,* and gunfire pop clearly:
+  * **`Quiet`** (`35%`, `-19.4 dB`) — Subtle vibe; max SFX & dialogue focus
+  * **`Balanced *`** (`55%`, `-12.1 dB`) — **Recommended default**
+  * **`Loud`** (`75%`, `-7.1 dB`) — Energetic arcade mix (soft-limited below `0 dB` clipping)
+* **Zero Control Conflicts & Click Isolation:** Never intercepts `↑ ↓ ← →`, `WASD`, `Space`, `Enter`, `R`, `C`, `F`, or `F1–F12`, and swallows mouse button/raw-input events while interacting so the Service Weapon never fires.
+* **Unicode + CJK Fonts, Marquee Pill & Zero Bundled Audio:** Supports `Segoe UI + Nirmala UI + library-only CJK`, sleek `320×50` top-right pill during matches (`H` toggles drawer inside matches; hidden on Pause/Menu/Loading). Drop your own `.mp3/.flac/.wav/.ogg/.m4a` files into `plugins\ControlWalkman\Music\<YourPlaylist>\`.
+* **Stage 2B-2 Walkman Clip Bridge:** Quietly monitors `andro_m09_use_walkman_stand.binanimclip` / `take_off` and falls back safely to a synthesized mechanical cassette latch click when unmounted outside `M09`.
 
-## Controls (Zero Movement-Key Conflicts!)
-- **`H` / `LB + D-Pad Left`** — Open compact **top-right** Music Player (cursor unlocked) / minimize (cursor released)
-- **Click Player Header or `List`** — Expand / collapse the scrollable Playlist drawer underneath
-- **Click Transport / Sliders** — `|<`, `Play`/`||`, `>|`, `SHF`, `ALL`/`1x`/`OFF`, seek bar, `VOL`, `Rescan`, `*` Like, `-` Minimize, `X` Stop & Close
-- **Optional Non-Movement Keys (while open):** `N`/`P` (or `PgDn`/`PgUp`) Next/Prev | `Tab` Cycle Playlist | `L` Like | `U` Rescan | `-`/`=` Vol | `M` Cursor Toggle | `Shift+H` / `X` Stop & Close
-- **Untouched Game Keys:** **`↑ ↓ ← →`, `WASD`, `Space`, `R`, `C`, `F`, `F1–F12`** pass straight through to *Control*!
+## Controls
+* **Hold `F` on `SHÜM 1` / `SHÜM 2` / `Jukebox`** — Opens `"Select your own song"`
+* **Click a song** — Arms it for the match & collapses to the slim `320×50` pill (cursor unlocked immediately!)
+* **Click `Native`** — Keeps vanilla music for that round
+* **Click `Quiet` / `Balanced *` / `Loud`** — Instant SFX-safe volume preset (saved to INI)
+* **During a match:** `H` toggles pill ↔ picker | `X` / `Shift+H` fades out & stops | `N`/`P` Next/Prev | `Tab` Playlist | `L` Like | `U` Rescan
 
 ## Installation (Opt-In Only)
-1. Ensure **`ControlTexturePoolGuard v1.2.0`** (`iphlpapi.dll`) is installed in your `Control\` folder.
+1. Ensure **`ControlTexturePoolGuard v1.2.1`** (`iphlpapi.dll`) is installed in `Control\`.
 2. Copy `ControlWalkman.asi` into `Control\plugins\ControlWalkman.asi`.
-3. In `Control\ControlTexturePoolGuard.ini`, set **`LoadWalkmanPlugin=1`**.
-4. Drop your own songs into `Control\plugins\ControlWalkman\Music\My_Playlist\`.
-5. To uninstall: set `LoadWalkmanPlugin=0` and delete `Control\plugins\ControlWalkman.asi` (your `Music\` folder stays untouched!).
+3. In `Control\ControlTexturePoolGuard.ini`, set `LoadWalkmanPlugin=1`.
+4. Drop songs into `Control\plugins\ControlWalkman\Music\My_Playlist\`.
+5. Uninstall: set `LoadWalkmanPlugin=0` and remove `ControlWalkman.asi` (your `Music\` stays untouched).

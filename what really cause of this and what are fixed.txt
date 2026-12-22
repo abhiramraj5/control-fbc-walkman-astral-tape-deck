@@ -69,3 +69,58 @@ Target: Control & Control Ultimate Edition (Update v1.30+ / Build 0.0.518.2177)
        * Hardened build (-fvisibility=hidden -s -Wl,--build-id=none
          -ffile-prefix-map) + SHA256SUMS.txt.
 ================================================================================
+
+
+================================================================================
+CONTROLWALKMAN v0.5.0 - EXCLUSIVE SHUM 1/2 + JUKEBOX PIVOT & SFX ROOT-CAUSE FIX
+================================================================================
+1. Why Dodge, Shield, Evade, Levitate & Pickup SFX Were Not Audible (v0.4.3):
+   - Root cause: ControlWalkman NEVER muted player ability SFX (kEerieEvents
+     contained zero ability SFX — only SM02 mission drone oop_evade_effect_drone).
+   - Live audit of ControlWalkman.ini revealed Volume=92 (MaxOutputGain=0.90),
+     pushing mastered music to linear gain 0.771 (-2.25 dB) right on top of
+     Control's native SFX mix. FFmpeg volumedetect on 15.29.43.04.mp4 measured
+     mean_volume -10.5 dB, max_volume 0.0 dB, and 10,665 clipped samples.
+   - Fix: Replaced the volume slider with 3 recommended SFX-safe presets backed
+     by a MaxOutputGain=0.75 headroom cap:
+       * Quiet    (35%) -> 0.107 gain (-19.4 dB)
+       * Balanced (55%) -> 0.248 gain (-12.1 dB) [RECOMMENDED DEFAULT]
+       * Loud     (75%) -> 0.440 gain ( -7.1 dB, soft-limited below 0 dB)
+
+2. Exclusive SHUM 1 + SHUM 2 (All Arcade Modes) + Jukebox (Expeditions):
+   - Free-roam activation removed (MatchOnlyMode=1 default). 'H' only reopens
+     or minimizes the player during an active SHUM / Jukebox match.
+   - Ashtray Maze (Take Control) is 100% UNTOUCHED (double-locked via
+     play_mus_diegetic_dlc02_takecontrol_001 + play_mus_research_maze /
+     mus_maze_*): cancels armed tracks before playback starts and immediately
+     restores MuteBackgroundMusic(0) with "YIELDED: MAZE" if ever triggered.
+   - Holding 'F' on SHUM 1, SHUM 2, or Jukebox hooks coregame's exported
+     InteractionComponentState::onInteractionStart / onInteractionComplete
+     (reading verified Northlight r::String layout +0x08 ptr / +0x18 len) and
+     opens the top-right card saying "Select your own song" with a one-click
+     "Native" button to keep vanilla audio for that round.
+   - Localization-safe fallback also triggers on arcade transition/enter and
+     play_mus_expeditions_01 events.
+
+3. Smooth Intro Wait & Equal-Power Fade-In / Fade-Out:
+   - SHUM 1 & SHUM 2 wait ArcadeIntroDelaySec (3.0s default) so the arcade
+     intro music finishes naturally, then mute ambient music and fade the
+     selected track in smoothly over 1.5s.
+   - Jukebox (Expeditions) waits until the loading screen clears, then fades
+     in over 1.5s.
+   - Match end / arcade death / Quit to Menu / [X] fades out smoothly over
+     1.2s and restores native audio cleanly.
+
+4. Unnecessary Code Removed (-20 KB smaller hardened binary):
+   - Removed 3D Wwise prop distance/occlusion polling (Query::GetPosition,
+     GetListeners, GetMaxRadius, GetObjectObstructionAndOcclusion).
+   - Removed 86-event eerie/horror ambient pausing (ExecuteActionOnPlayingID,
+     SuppressEerieAmbient).
+   - Removed DialogueManager exertion-grunt debug spam.
+   - Removed boxy volume slider (replaced with Quiet / Balanced* / Loud).
+   - Removed verbose Stage 2B-1 discovery logging spam; trimmed Wwise event
+     table from 203 -> 28 verified events.
+   - Kept Stage 2B-2 Walkman clip-availability monitor (safe cassette click
+     SFX fallback when andro_m09_use_walkman_stand.binanimclip is unmounted
+     outside M09).
+================================================================================

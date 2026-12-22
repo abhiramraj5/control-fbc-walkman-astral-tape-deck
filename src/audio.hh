@@ -12,6 +12,7 @@ namespace cw
 		bool isPlaying = false;
 		bool pausedByUser = false;
 		bool pausedByGame = false;
+		bool fadingOut = false;
 		bool finishedNaturally = false;
 		double positionSec = 0.0;
 		double durationSec = 0.0;
@@ -30,8 +31,10 @@ namespace cw
 		void Shutdown();
 		void PrepareProcessTermination();
 
-		bool PlayTrack(const TrackInfo& track);
+		// fadeInSec > 0 ramps smoothly from silence (0.0) up to target preset gain.
+		bool PlayTrack(const TrackInfo& track, float fadeInSec = 0.0f);
 		void Stop();
+		void FadeOutAndStop(float fadeOutSec);
 		void SetUserPaused(bool paused);
 		void ToggleUserPaused();
 		void SetGamePaused(bool paused);
