@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.4.2 ready! In-game only: true AkTransform 3D distance + levitate-grunt filter + CJK/marquee + 400ms eerie fade active; Shift+H / [X] to stop.");
+		cw::log::Info("ControlWalkman v0.4.3 ready! In-game only: AkTransform 3D distance + levitate-grunt filter + CJK/marquee + Stage 2B-1 discovery active; Shift+H / [X] to stop.");
 		return 0;
 	}
 }

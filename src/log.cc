@@ -37,7 +37,7 @@ namespace cw::log
 			gFile = _wfopen(logPath, L"wb");
 			if (gFile)
 			{
-				std::fprintf(gFile, "=== ControlWalkman v0.4.2 (razzprime23, MIT License) ===\r\n");
+				std::fprintf(gFile, "=== ControlWalkman v0.4.3 (razzprime23, MIT License) ===\r\n");
 				std::fflush(gFile);
 			}
 		}

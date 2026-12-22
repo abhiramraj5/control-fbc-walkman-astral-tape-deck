@@ -110,6 +110,20 @@ int main()
 	const float wallGain = cw::ComputePropProximityScale(4.0f, 1.0f, 15.0f, 0.0f);
 	CHECK(std::fabs(wallGain - 1.0f) < 0.001f, "Thick wall occlusion (occ=1.0) keeps custom music 100% with zero false DUCKED badge");
 
+	// 3c. Stage 2B-2 upper-body bone mask & blend-envelope tests
+	const auto envIn = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::PutOnBlend, 0.09f, 1.2f, false);
+	CHECK(envIn.weight01 > 0.4f && envIn.weight01 < 0.6f && !envIn.headsetVisible && !envIn.finished, "PutOn ease-in midpoint keeps headset hidden");
+	const auto envMid = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::PutOnBlend, 0.60f, 1.2f, false);
+	CHECK(std::fabs(envMid.weight01 - 1.0f) < 0.001f && envMid.headsetVisible, "PutOn mid-clip shows headset at full blend");
+	const auto envCombat = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::PutOnBlend, 0.50f, 1.2f, true);
+	CHECK(envCombat.finished && envCombat.weight01 == 0.0f && !envCombat.headsetVisible, "Combat/Maze immediately cancels Walkman clip");
+	const auto envOff = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::TakeOffBlend, 0.80f, 1.0f, false);
+	CHECK(!envOff.headsetVisible && envOff.weight01 > 0.5f, "TakeOff hides headset after 55% progress");
+	const std::vector<std::string> sampleBones = { "root", "pelvis", "thigh_l", "calf_r", "foot_l", "spine1", "neck", "head", "clavicle_r", "upperarm_r", "hand_r" };
+	const auto mask = cw::BuildUpperBodyBoneMask(sampleBones);
+	CHECK(mask[0] == 0 && mask[1] == 0 && mask[2] == 0 && mask[3] == 0 && mask[4] == 0, "Lower-body/pelvis/root bones strictly 0");
+	CHECK(mask[5] == 255 && mask[6] == 255 && mask[7] == 255 && mask[8] == 255 && mask[9] == 255 && mask[10] == 255, "Upper-body bones masked to 255");
+
 	// 4. Config validation (blocks F=0x46 & F1-F12)
 	const fs::path tmpRoot = fs::temp_directory_path() / L"cw_unit_test";
 	std::error_code ec;

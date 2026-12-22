@@ -93,7 +93,7 @@ namespace cw
 	{
 		char buf[1024]{};
 		int n = std::snprintf(buf, sizeof(buf),
-			"; ControlWalkman v0.4.2 configuration (razzprime23, MIT License)\r\n"
+			"; ControlWalkman v0.4.3 configuration (razzprime23, MIT License)\r\n"
 			"; Drop your own .mp3/.flac/.wav/.ogg/.m4a songs into plugins\\ControlWalkman\\Music\\<Playlist>\\\r\n"
 			"[Walkman]\r\n"
 			"; Virtual-key hex codes (default 0x48 = H, 0x58 = X; F and F1-F12 are reserved/blocked)\r\n"
