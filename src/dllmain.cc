@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.1.0 ready! Press H (default) to open right-middle Walkman, X to stop/close.");
+		cw::log::Info("ControlWalkman v0.2.2 ready! Press H (or LB+D-Pad Left) to open right-middle Walkman, Shift+H / X to stop/close.");
 		return 0;
 	}
 }

@@ -41,6 +41,10 @@ namespace cw
 			Contains(s, "jallujuna") ||
 			Contains(s, "play_menu_music_") ||
 			Contains(s, "stop_menu_music_") ||
+			Contains(s, "play_mus_menu") ||
+			Contains(s, "stop_mus_menu") ||
+			Contains(s, "pause_mus_menu") ||
+			Contains(s, "resume_mus_menu") ||
 			Contains(s, "hiss_marshall_reveal_music") ||
 			Contains(s, "wake_presence_01_music") ||
 			Contains(s, "isolation_lift_music") ||
@@ -104,7 +108,8 @@ namespace cw
 	void WwiseYieldTracker::OnEvent(const char* eventName, uint64_t nowMs)
 	{
 		const std::string low = ToLower(eventName);
-		const bool isMenu = StartsWith(low, "play_menu_music_") || StartsWith(low, "stop_menu_music_");
+		const bool isMenu = StartsWith(low, "play_menu_music_") || StartsWith(low, "stop_menu_music_") ||
+		                    Contains(low, "mus_menu");
 		const WwiseEventClass cls = ClassifyWwiseEvent(eventName);
 		switch (cls)
 		{

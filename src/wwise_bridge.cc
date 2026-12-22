@@ -30,6 +30,8 @@ namespace cw
 		std::atomic<uint32_t> gLastDialogueLineId{ 0 };
 		std::atomic<uint64_t> gLastDialogueStartMs{ 0 };
 		std::atomic<bool> gHooksInstalled{ false };
+		std::atomic<bool> gLoggedFirstEvent{ false };
+		std::atomic<bool> gLoggedFirstDlg{ false };
 
 		uint64_t NowMs() { return GetTickCount64(); }
 
@@ -37,6 +39,8 @@ namespace cw
 		{
 			if (name && *name)
 			{
+				if (!gLoggedFirstEvent.exchange(true, std::memory_order_relaxed))
+					log::Info("WwiseBridge live proof: first PostEventA='%s' (class=%d)", name, static_cast<int>(ClassifyWwiseEvent(name)));
 				const WwiseEventClass cls = ClassifyWwiseEvent(name);
 				if (cls != WwiseEventClass::OtherSfx)
 				{
@@ -51,6 +55,8 @@ namespace cw
 		{
 			if (name && *name)
 			{
+				if (!gLoggedFirstEvent.exchange(true, std::memory_order_relaxed))
+					log::Info("WwiseBridge live proof: first PostEventW captured");
 				const WwiseEventClass cls = ClassifyWwiseEventWide(name);
 				if (cls != WwiseEventClass::OtherSfx)
 				{
@@ -68,6 +74,8 @@ namespace cw
 		uint32_t HookDlgPlay(void* self, uint32_t lineId, uint64_t goId, void* extSrc, int unk)
 		{
 			const uint32_t ret = gOrigDlgPlay(self, lineId, goId, extSrc, unk);
+			if (!gLoggedFirstDlg.exchange(true, std::memory_order_relaxed))
+				log::Info("WwiseBridge live proof: first DialogueManager::playDialogueLine id=%u", ret != 0 ? ret : lineId);
 			const uint32_t trackedId = ret != 0 ? ret : lineId;
 			gLastDialogueLineId.store(trackedId, std::memory_order_release);
 			gLastDialogueStartMs.store(NowMs(), std::memory_order_release);

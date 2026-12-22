@@ -176,7 +176,7 @@ namespace cw::hud
 					                       desc.BufferDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
 					log::Info("DX12 swapchain format=%u buffers=%u (%s)",
 						static_cast<unsigned>(desc.BufferDesc.Format), count,
-						isHdrFmt ? "HDR10/scRGB" : "SDR/UNORM");
+						isHdrFmt ? "10-bit SDR/HDR10" : "8-bit SDR/UNORM");
 				}
 				ImGui_ImplDX12_InitInfo init{};
 				init.Device = gD12Dev;
@@ -414,7 +414,7 @@ namespace cw::hud
 					DrawEqBars(dl, ImVec2(wp.x + pw - 74 * s, wp.y + 24 * s), s, snap.playback.eqBars, snap.isPlaying);
 
 					ImGui::SetCursorPos(ImVec2(66 * s, 12 * s));
-					ImGui::TextUnformatted("FBC WALKMAN v0.2 | AUDIO");
+					ImGui::TextUnformatted("FBC WALKMAN v0.2.2|AUDIO");
 					ImGui::SetCursorPos(ImVec2(66 * s, 30 * s));
 					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.16f, 0.16f, 1.0f));
 					ImGui::Text("%s  VOL %d%%", YieldLabel(snap), snap.config.volume);
@@ -547,14 +547,28 @@ namespace cw::hud
 		{
 			if (!gTerminating.load(std::memory_order_acquire) && sc)
 			{
+				// Always attach WndProc + log swapchain format on the FIRST Present() (even while hidden),
+				// so the keyboard 'H' and 'Shift+H' hotkeys work immediately on launch!
+				DXGI_SWAP_CHAIN_DESC sd{};
+				const bool gotDesc = SUCCEEDED(sc->GetDesc(&sd)) && (sd.OutputWindow != nullptr);
+				if (gotDesc && !gImGuiInit)
+				{
+					EnsureImGuiWin32(sd.OutputWindow);
+					if (!gD12FormatLogged && !gIsDx11)
+					{
+						gD12FormatLogged = true;
+						const bool isHdrFmt = (sd.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+						                       sd.BufferDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+						log::Info("DX12 swapchain format=%u buffers=%u (%s)",
+							static_cast<unsigned>(sd.BufferDesc.Format), sd.BufferCount,
+							isHdrFmt ? "10-bit SDR/HDR10" : "8-bit SDR/UNORM");
+					}
+				}
 				TickFrameLogic();
 				const bool visible = (gCtrl && gCtrl->GetUiMode() != WalkmanUiMode::Off);
-				if (visible)
+				if (visible && gotDesc)
 				{
-					DXGI_SWAP_CHAIN_DESC sd{};
-					if (SUCCEEDED(sc->GetDesc(&sd)) && sd.OutputWindow)
 					{
-						EnsureImGuiWin32(sd.OutputWindow);
 						if (gIsDx11)
 						{
 							if (!gD11Dev && SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&gD11Dev))))

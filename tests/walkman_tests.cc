@@ -50,6 +50,8 @@ int main()
 	CHECK(cw::ClassifyWwiseEvent("play_mus_diegetic_dlc02_takecontrol_001") == cw::WwiseEventClass::ProtectedStart, "Take Control SHUM protected");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_jallujuna") == cw::WwiseEventClass::ProtectedStart, "Jallujuna protected");
 	CHECK(cw::ClassifyWwiseEvent("play_menu_music_oldgods") == cw::WwiseEventClass::ProtectedStart, "Menu music protected");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_menu") == cw::WwiseEventClass::ProtectedStart, "Live play_mus_menu protected");
+	CHECK(cw::ClassifyWwiseEvent("stop_mus_menu") == cw::WwiseEventClass::ProtectedStop, "Live stop_mus_menu stops menu yield");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_diegetic_potf_my_dark_disquiet") == cw::WwiseEventClass::DiegeticStart, "My Dark Disquiet diegetic");
 	CHECK(cw::ClassifyWwiseEvent("pause_mus_diegetic_potf_my_dark_disquiet") == cw::WwiseEventClass::DiegeticPause, "My Dark Disquiet pause");
 	CHECK(cw::ClassifyWwiseEvent("play_env_motel_radio_bossa_nova_licenced_001") == cw::WwiseEventClass::DiegeticStart, "Motel radio diegetic");
