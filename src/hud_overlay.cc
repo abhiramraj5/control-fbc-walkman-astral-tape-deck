@@ -559,16 +559,24 @@ namespace cw::hud
 			dl->PopClipRect();
 		}
 
-		const char* YieldLabel(const WalkmanSnapshot& snap)
+		const char* YieldLabel(const WalkmanSnapshot& snap, char* buf, size_t cap)
 		{
 			if (snap.matchPhase == MatchPhase::BlockedMaze || snap.yieldReason == YieldReason::AshtrayMazeOrProtected)
 				return "YIELDED: MAZE";
-			if (snap.matchPhase == MatchPhase::SelectTrack)
-				return "SELECT SONG";
+			if (snap.matchPhase == MatchPhase::SelectQueue)
+				return "SELECT SONGS";
 			if (snap.matchPhase == MatchPhase::ArmedWaitingIntro)
 				return (snap.matchSource == MatchSource::Jukebox) ? "WAITING LOAD..." : "WAITING INTRO...";
 			if (snap.pausedByUser) return "PAUSED";
-			if (snap.isPlaying) return "PLAYING";
+			if (snap.isPlaying)
+			{
+				if (!snap.selectedQueue.empty())
+				{
+					std::snprintf(buf, cap, "PLAYING %zu/%zu", snap.queueCursor + 1, snap.selectedQueue.size());
+					return buf;
+				}
+				return "PLAYING";
+			}
 			return "READY";
 		}
 
@@ -624,44 +632,46 @@ namespace cw::hud
 			if (snap.uiMode == WalkmanUiMode::PlayingMinimized)
 			{
 				gRectValid.store(false, std::memory_order_release);
-				const float pw = 320.0f * s, ph = 50.0f * s;
+				const float pw = 336.0f * s, ph = 52.0f * s;
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_pill", nullptr, wf))
 				{
 					ImDrawList* dl = ImGui::GetWindowDrawList();
 					const ImVec2 wp = ImGui::GetWindowPos();
-					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 2.5f * s), IM_COL32(60, 64, 76, 170), 2.0f * s);
+					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.0f * s), IM_COL32(60, 64, 76, 175), 2.0f * s);
 					const float frac = (snap.hasTrack && snap.playback.durationSec > 0.0)
 						? static_cast<float>(std::clamp(snap.playback.positionSec / snap.playback.durationSec, 0.0, 1.0)) : 0.0f;
 					if (frac > 0.0f)
-						dl->AddRectFilled(wp, ImVec2(wp.x + pw * frac, wp.y + 2.5f * s), IM_COL32(226, 52, 52, 255), 2.0f * s);
+						dl->AddRectFilled(wp, ImVec2(wp.x + pw * frac, wp.y + 3.0f * s), IM_COL32(230, 52, 52, 255), 2.0f * s);
 
 					DrawCassetteReels(dl, ImVec2(wp.x + 28 * s, wp.y + ph * 0.5f + 1.0f * s), s * 0.74f, snap.isPlaying, elapsed);
-					DrawEqBars(dl, ImVec2(wp.x + pw - 40 * s, wp.y + 16 * s), s, snap.playback.eqBars, snap.isPlaying);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 40 * s, wp.y + 17 * s), s, snap.playback.eqBars, snap.isPlaying);
 
 					std::string title;
 					if (snap.matchPhase == MatchPhase::BlockedMaze) title = "Ashtray Maze (Native Audio)";
-					else if (snap.matchPhase == MatchPhase::ArmedWaitingIntro && snap.hasArmedTrack) title = snap.armedTrackTitle;
 					else if (snap.hasTrack) title = snap.playback.currentTrack.title;
-					else title = "No Track";
+					else if (!snap.selectedQueue.empty() && snap.selectedQueue[0] < snap.tracks.size())
+						title = snap.tracks[snap.selectedQueue[0]].title;
+					else title = "Queue Ready";
 
-					DrawMarqueeText(ImVec2(wp.x + 56 * s, wp.y + 7 * s), pw - 106 * s, title.c_str(),
-						elapsed, snap.isPlaying && !snap.yieldedFull, IM_COL32(240, 242, 248, 255));
+					DrawMarqueeText(ImVec2(wp.x + 56 * s, wp.y + 8 * s), pw - 106 * s, title.c_str(),
+						elapsed, snap.isPlaying && !snap.yieldedFull, IM_COL32(244, 246, 250, 255));
 
-					ImGui::SetCursorPos(ImVec2(56 * s, 27 * s));
-					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.34f, 0.34f, 1.0f));
+					char ybuf[32]{};
+					ImGui::SetCursorPos(ImVec2(56 * s, 29 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.36f, 0.36f, 1.0f));
 					if (snap.matchPhase == MatchPhase::BlockedMaze)
 						ImGui::TextUnformatted("YIELDED: MAZE");
 					else
-						ImGui::Text("%s  (ESC: Songs)", YieldLabel(snap));
+						ImGui::Text("%s  (ESC: Queue)", YieldLabel(snap, ybuf, sizeof(ybuf)));
 					ImGui::PopStyleColor();
 				}
 				ImGui::End();
 			}
 			else
 			{
-				const float pw = 368.0f * s;
-				const float ph = snap.playlistExpanded ? (438.0f * s) : (164.0f * s);
+				const float pw = 388.0f * s;
+				const float ph = 492.0f * s;
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_player", nullptr, wf))
 				{
@@ -674,76 +684,69 @@ namespace cw::hud
 					gRectB.store(static_cast<LONG>(wp.y + ws.y), std::memory_order_relaxed);
 					gRectValid.store(snap.interactiveMenu, std::memory_order_release);
 
-					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.0f * s), IM_COL32(226, 52, 52, 255), 2.0f * s);
+					// Subtle FBC top accent strip + sleek glass inner sheen
+					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.5f * s), IM_COL32(230, 52, 52, 255), 2.0f * s);
+					dl->AddRectFilled(ImVec2(wp.x + 1, wp.y + 4 * s), ImVec2(wp.x + pw - 1, wp.y + 58 * s), IM_COL32(255, 255, 255, 9));
 
-					// Clickable header opens/collapses Playlist drawer
-					ImGui::SetCursorPos(ImVec2(8 * s, 8 * s));
-					if (ImGui::InvisibleButton("##cw_hdr_click", ImVec2(pw - 98 * s, 46 * s)))
-						gCtrl->TogglePlaylistExpanded(nowMs);
-					DrawCassetteReels(dl, ImVec2(wp.x + 33 * s, wp.y + 32 * s), s * 0.88f, snap.isPlaying, elapsed);
-					DrawEqBars(dl, ImVec2(wp.x + pw - 126 * s, wp.y + 22 * s), s, snap.playback.eqBars, snap.isPlaying);
+					DrawCassetteReels(dl, ImVec2(wp.x + 34 * s, wp.y + 32 * s), s * 0.90f, snap.isPlaying, elapsed);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 74 * s, wp.y + 22 * s), s, snap.playback.eqBars, snap.isPlaying);
 
-					ImGui::SetCursorPos(ImVec2(64 * s, 10 * s));
-					std::string title;
-					if (snap.matchPhase == MatchPhase::SelectTrack) title = "Select your own song";
-					else if (snap.matchPhase == MatchPhase::ArmedWaitingIntro && snap.hasArmedTrack) title = TruncateUtf8(snap.armedTrackTitle, 20);
-					else if (snap.hasTrack) title = TruncateUtf8(snap.playback.currentTrack.title, 20);
-					else title = "Select your own song";
-					ImGui::TextUnformatted(title.c_str());
+					ImGui::SetCursorPos(ImVec2(66 * s, 11 * s));
+					std::string headerTitle;
+					if (snap.matchPhase == MatchPhase::PlayingInMatch && snap.hasTrack)
+						headerTitle = TruncateUtf8(snap.playback.currentTrack.title, 22);
+					else
+						headerTitle = "Select Your Songs";
+					ImGui::TextUnformatted(headerTitle.c_str());
 
-					ImGui::SetCursorPos(ImVec2(64 * s, 30 * s));
-					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.34f, 0.34f, 1.0f));
+					ImGui::SetCursorPos(ImVec2(66 * s, 32 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.36f, 0.36f, 1.0f));
 					if (snap.hasTrack && snap.matchPhase == MatchPhase::PlayingInMatch)
 					{
-						char tCur[16]{ "0:00" }, tTot[16]{ "0:00" };
+						char tCur[16]{ "0:00" }, tTot[16]{ "0:00" }, ybuf[32]{};
 						FormatTime(snap.playback.positionSec, tCur, sizeof(tCur));
 						FormatTime(snap.playback.durationSec, tTot, sizeof(tTot));
-						ImGui::Text("%s  %s / %s", YieldLabel(snap), tCur, tTot);
+						ImGui::Text("%s  %s / %s", YieldLabel(snap, ybuf, sizeof(ybuf)), tCur, tTot);
 					}
-					else if (snap.nearDistMeters >= 0.0f && snap.matchPhase == MatchPhase::SelectTrack)
+					else if (snap.nearDistMeters >= 0.0f && snap.matchPhase == MatchPhase::SelectQueue)
 					{
-						ImGui::Text("%s  %.1fm  %zu songs", MatchSourceTag(snap.matchSource), snap.nearDistMeters, snap.tracks.size());
+						ImGui::Text("%s  %.1fm  |  %zu songs", MatchSourceTag(snap.matchSource), snap.nearDistMeters, snap.tracks.size());
 					}
 					else
 					{
-						ImGui::Text("%s  %zu songs", MatchSourceTag(snap.matchSource), snap.tracks.size());
+						ImGui::Text("%s  |  %zu songs", MatchSourceTag(snap.matchSource), snap.tracks.size());
 					}
 					ImGui::PopStyleColor();
 
-					// One-click "Native" skip button + Stop/Close (NO 'H', NO '-' button needed!)
-					ImGui::SetCursorPos(ImVec2(pw - 88 * s, 13 * s));
-					if (ImGui::Button("Native##cw_nat", ImVec2(52 * s, 24 * s))) gCtrl->OnSkipToNative(nowMs);
-					ImGui::SetCursorPos(ImVec2(pw - 32 * s, 13 * s));
+					// Clean [X] close (triggers TAKE_OFF animation!)
+					ImGui::SetCursorPos(ImVec2(pw - 36 * s, 15 * s));
+					ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.12f, 0.13f, 0.92f));
 					if (ImGui::Button("X##cw_close", ImVec2(24 * s, 24 * s))) gCtrl->OnStopAndClose();
+					ImGui::PopStyleColor();
 
 					// Thin clickable Seek Bar
 					float posFrac = (snap.hasTrack && snap.playback.durationSec > 0.0)
 						? static_cast<float>(std::clamp(snap.playback.positionSec / snap.playback.durationSec, 0.0, 1.0)) : 0.0f;
-					if (ThinProgressBar("##cw_seek", ImVec2(12 * s, 58 * s), pw - 24 * s, 15 * s, s, posFrac, snap.hasTrack))
+					if (ThinProgressBar("##cw_seek", ImVec2(12 * s, 62 * s), pw - 24 * s, 14 * s, s, posFrac, snap.hasTrack))
 						gCtrl->SeekFraction(posFrac, nowMs);
 
-					// Transport Row: |<  Play/||  >|  SHF  ALL  List
-					ImGui::SetCursorPos(ImVec2(12 * s, 79 * s));
-					if (ImGui::Button("|<##cw_prev", ImVec2(36 * s, 26 * s))) gCtrl->PrevTrack(nowMs);
-					ImGui::SameLine(0, 5 * s);
-					if (ImGui::Button(snap.isPlaying ? "||##cw_pp" : "Play##cw_pp", ImVec2(54 * s, 26 * s))) gCtrl->TogglePlayPause(nowMs);
-					ImGui::SameLine(0, 5 * s);
-					if (ImGui::Button(">|##cw_next", ImVec2(36 * s, 26 * s))) gCtrl->NextTrack(false, nowMs);
+					// Transport Row (NO SHUFFLE — pure ordered queue!)
+					ImGui::SetCursorPos(ImVec2(12 * s, 82 * s));
+					if (ImGui::Button("|<##cw_prev", ImVec2(38 * s, 26 * s))) gCtrl->PrevTrack(nowMs);
+					ImGui::SameLine(0, 6 * s);
+					if (ImGui::Button(snap.isPlaying ? "||##cw_pp" : "Play##cw_pp", ImVec2(58 * s, 26 * s))) gCtrl->TogglePlayPause(nowMs);
+					ImGui::SameLine(0, 6 * s);
+					if (ImGui::Button(">|##cw_next", ImVec2(38 * s, 26 * s))) gCtrl->NextTrack(false, nowMs);
+					ImGui::SameLine(0, 10 * s);
+					const bool loopOn = (snap.config.repeat == RepeatMode::All);
+					if (loopOn) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.16f, 0.16f, 0.95f));
+					if (ImGui::Button(loopOn ? "Loop: ALL##cw_lp" : "Loop: OFF##cw_lp", ImVec2(92 * s, 26 * s))) gCtrl->ToggleRepeat(nowMs);
+					if (loopOn) ImGui::PopStyleColor();
 					ImGui::SameLine(0, 8 * s);
-					if (snap.config.shuffle) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.14f, 0.14f, 0.95f));
-					if (ImGui::Button("SHF##cw_shf", ImVec2(42 * s, 26 * s))) gCtrl->ToggleShuffle(nowMs);
-					if (snap.config.shuffle) ImGui::PopStyleColor();
-					ImGui::SameLine(0, 5 * s);
-					const char* rptLbl = (snap.config.repeat == RepeatMode::All) ? "ALL" : (snap.config.repeat == RepeatMode::One ? "1x" : "OFF");
-					if (ImGui::Button(rptLbl, ImVec2(42 * s, 26 * s))) gCtrl->CycleRepeat(nowMs);
-					ImGui::SameLine(0, 8 * s);
-					if (snap.playlistExpanded) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.20f, 0.20f, 0.96f));
-					if (ImGui::Button(snap.playlistExpanded ? "Hide##cw_pl" : "List##cw_pl", ImVec2(pw - 255 * s, 26 * s)))
-						gCtrl->TogglePlaylistExpanded(nowMs);
-					if (snap.playlistExpanded) ImGui::PopStyleColor();
+					if (ImGui::Button("Clear##cw_clr", ImVec2(pw - 280 * s, 26 * s))) gCtrl->ClearQueue(nowMs);
 
-					// Recommended SFX-Safe Volume Presets (NO slider — keeps dodge/shield/evade/levitate/pickup SFX crisp!)
-					ImGui::SetCursorPos(ImVec2(12 * s, 113 * s));
+					// Recommended SFX-Safe Mix Presets (NO slider!)
+					ImGui::SetCursorPos(ImVec2(12 * s, 116 * s));
 					ImGui::TextUnformatted("MIX:");
 					const int curVol = snap.config.volume;
 					const bool isQuiet = (curVol <= 45);
@@ -751,77 +754,81 @@ namespace cw::hud
 					const bool isLoud = (curVol > 65);
 
 					ImGui::SameLine(52 * s, 0);
-					if (isQuiet) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.19f, 0.19f, 0.96f));
-					if (ImGui::Button("Quiet##cw_vq", ImVec2(76 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetQuiet, nowMs);
+					if (isQuiet) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.20f, 0.20f, 0.96f));
+					if (ImGui::Button("Quiet##cw_vq", ImVec2(82 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetQuiet, nowMs);
 					if (isQuiet) ImGui::PopStyleColor();
 
-					ImGui::SameLine(0, 6 * s);
-					if (isBal) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.19f, 0.19f, 0.96f));
-					if (ImGui::Button("Balanced *##cw_vb", ImVec2(114 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetBalanced, nowMs);
+					ImGui::SameLine(0, 8 * s);
+					if (isBal) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.20f, 0.20f, 0.96f));
+					if (ImGui::Button("Balanced *##cw_vb", ImVec2(120 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetBalanced, nowMs);
 					if (isBal) ImGui::PopStyleColor();
 
-					ImGui::SameLine(0, 6 * s);
-					if (isLoud) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.82f, 0.19f, 0.19f, 0.96f));
-					if (ImGui::Button("Loud##cw_vl", ImVec2(76 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetLoud, nowMs);
+					ImGui::SameLine(0, 8 * s);
+					if (isLoud) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.20f, 0.20f, 0.96f));
+					if (ImGui::Button("Loud##cw_vl", ImVec2(82 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetLoud, nowMs);
 					if (isLoud) ImGui::PopStyleColor();
 
-					ImGui::SetCursorPos(ImVec2(12 * s, 141 * s));
-					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.72f, 0.78f, 1.0f));
-					if (!snap.interactiveMenu)
-						ImGui::TextUnformatted("Press F or ESC to use mouse  |  Ashtray Maze safe");
+					// Ordered Queue Summary Strip
+					ImGui::SetCursorPos(ImVec2(12 * s, 148 * s));
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.80f, 0.86f, 1.0f));
+					if (snap.selectedQueue.empty())
+						ImGui::TextUnformatted("Tap songs below in exact order (NO shuffle)");
 					else
-						ImGui::TextUnformatted("* Recommended for clear SFX  |  Ashtray Maze safe");
+						ImGui::Text("ORDER QUEUE: %zu selected  (plays #1 -> #%zu)", snap.selectedQueue.size(), snap.selectedQueue.size());
 					ImGui::PopStyleColor();
 
-					// Expandable Playlist Drawer
-					if (snap.playlistExpanded)
+					ImGui::SetCursorPosY(170 * s);
+					ImGui::Separator();
+
+					// SINGLE Master Scrollable Song List with numbered queue badges (1, 2, 3...)
+					ImGui::BeginChild("##cw_list", ImVec2(0, 286 * s), false);
+					if (snap.tracks.empty())
 					{
-						ImGui::SetCursorPosY(166 * s);
-						ImGui::Separator();
-						ImGui::SetCursorPosX(10 * s);
-						for (size_t pi = 0; pi < snap.playlists.size(); ++pi)
-						{
-							if (pi > 0) ImGui::SameLine(0, 4 * s);
-							const bool activeTab = (snap.playlists[pi] == snap.activePlaylist);
-							if (activeTab) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.86f, 0.20f, 0.20f, 0.96f));
-							std::string tab = TruncateUtf8(snap.playlists[pi], 11);
-							if (ImGui::SmallButton((tab + "##tab" + std::to_string(pi)).c_str()))
-								gCtrl->SetPlaylistByName(snap.playlists[pi], nowMs);
-							if (activeTab) ImGui::PopStyleColor();
-						}
-						ImGui::SameLine();
-						if (ImGui::SmallButton("Rescan##cw_u")) gCtrl->RescanLibrary();
-
-						ImGui::Separator();
-						ImGui::BeginChild("##cw_list", ImVec2(0, 214 * s), false);
-						if (snap.activeIndices.empty())
-						{
-							ImGui::TextWrapped("No songs found.\nDrop .mp3/.flac/.wav/.ogg/.m4a into:\nplugins\\ControlWalkman\\Music\\My_Playlist\\");
-						}
-						else
-						{
-							for (size_t row = 0; row < snap.activeIndices.size(); ++row)
-							{
-								const size_t gi = snap.activeIndices[row];
-								const auto& tr = snap.tracks[gi];
-								const bool isCur = (gi == snap.currentGlobalIdx);
-								const bool isLiked = (snap.likedRelPaths.count(tr.relPathUtf8) > 0);
-								if (ImGui::SmallButton((std::string(isLiked ? "*" : "+") + "##lk" + std::to_string(gi)).c_str()))
-									gCtrl->ToggleLikeGlobal(gi, nowMs);
-								ImGui::SameLine(0, 5 * s);
-								std::string label = std::string(isCur ? "> " : "") + TruncateUtf8(tr.title, 33);
-								if (isCur) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.86f, 0.20f, 0.20f, 0.55f));
-								if (ImGui::Selectable((label + "##tr" + std::to_string(gi)).c_str(), isCur))
-									gCtrl->PlayGlobalTrack(gi, nowMs);
-								if (isCur) ImGui::PopStyleColor();
-							}
-						}
-						ImGui::EndChild();
-
-						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.72f, 0.78f, 1.0f));
-						ImGui::TextUnformatted("<5m Auto-Open  |  Pause: Change Song  |  X: Off");
-						ImGui::PopStyleColor();
+						ImGui::TextWrapped("No songs found.\nDrop .mp3/.flac/.wav/.ogg/.m4a into:\nplugins\\ControlWalkman\\Music\\My_Playlist\\");
 					}
+					else
+					{
+						for (size_t gi = 0; gi < snap.tracks.size(); ++gi)
+						{
+							const auto& tr = snap.tracks[gi];
+							const auto qIt = std::find(snap.selectedQueue.begin(), snap.selectedQueue.end(), gi);
+							const bool inQueue = (qIt != snap.selectedQueue.end());
+							const size_t qPos = inQueue ? (static_cast<size_t>(qIt - snap.selectedQueue.begin()) + 1) : 0;
+							const bool isCur = (gi == snap.currentGlobalIdx && snap.matchPhase == MatchPhase::PlayingInMatch);
+
+							char badge[16]{};
+							if (inQueue) std::snprintf(badge, sizeof(badge), "%zu", qPos);
+							else std::snprintf(badge, sizeof(badge), "+");
+
+							if (inQueue) ImGui::PushStyleColor(ImGuiCol_Button, isCur ? ImVec4(0.95f, 0.25f, 0.25f, 1.0f) : ImVec4(0.72f, 0.16f, 0.16f, 0.94f));
+							if (ImGui::Button((std::string(badge) + "##q" + std::to_string(gi)).c_str(), ImVec2(32 * s, 24 * s)))
+								gCtrl->ToggleQueueTrack(gi, nowMs);
+							if (inQueue) ImGui::PopStyleColor();
+
+							ImGui::SameLine(0, 6 * s);
+							std::string label = std::string(isCur ? "> " : "") + TruncateUtf8(tr.title, 34);
+							if (isCur) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.86f, 0.20f, 0.20f, 0.55f));
+							if (ImGui::Selectable((label + "##tr" + std::to_string(gi)).c_str(), isCur || inQueue, 0, ImVec2(0, 24 * s)))
+							{
+								if (snap.matchPhase == MatchPhase::PlayingInMatch)
+									gCtrl->PlayTrackImmediate(gi, nowMs);
+								else
+									gCtrl->ToggleQueueTrack(gi, nowMs);
+							}
+							if (isCur) ImGui::PopStyleColor();
+						}
+					}
+					ImGui::EndChild();
+
+					ImGui::Separator();
+					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.72f, 0.78f, 1.0f));
+					if (!snap.interactiveMenu)
+						ImGui::TextUnformatted("Press F or ESC to pick songs  |  X: Close + Take Off");
+					else if (snap.matchPhase == MatchPhase::PlayingInMatch)
+						ImGui::TextUnformatted("Click song to play now  |  +/- edits order queue");
+					else
+						ImGui::TextUnformatted("Ordered 1->2->3  |  Hold F to start  |  X: Close");
+					ImGui::PopStyleColor();
 				}
 				ImGui::End();
 			}

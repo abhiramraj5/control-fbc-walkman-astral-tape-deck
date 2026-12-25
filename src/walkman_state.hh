@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -24,11 +23,12 @@ namespace cw
 
 	enum class MatchPhase : int
 	{
-		Idle = 0,               // Outer open area / free-roam — 100% hidden & silent!
-		SelectTrack = 1,        // <= 5.0m from SHUM 1/2 or Jukebox -> auto-open "Select your own song"
-		ArmedWaitingIntro = 2,  // Song chosen; waiting for SHUM intro stinger / Jukebox Expedition load
-		PlayingInMatch = 3,     // Active match music playing (Pause menu opens song selector!)
-		BlockedMaze = 4         // Ashtray Maze / Take Control detected — native audio 100% untouched!
+		Idle = 0,              // Outer open area / free-roam — 100% hidden & silent!
+		PuttingOnAnim = 1,     // <= 5m: Walkman PUT_ON animation playing before queue picker opens!
+		SelectQueue = 2,       // Single-playlist ordered queue picker open (pick #1, #2, #3...)
+		ArmedWaitingIntro = 3, // Queue ready; waiting for SHUM intro (3.0s) or Jukebox load to finish
+		PlayingInMatch = 4,    // Playing exact selected queue in order (#1 -> #2 -> #3, NO shuffle!)
+		BlockedMaze = 5        // Ashtray Maze / Take Control detected — native audio 100% untouched!
 	};
 
 	struct WalkmanSnapshot
@@ -36,25 +36,19 @@ namespace cw
 		WalkmanUiMode uiMode = WalkmanUiMode::Off;
 		MatchPhase matchPhase = MatchPhase::Idle;
 		MatchSource matchSource = MatchSource::None;
-		bool interactiveMenu = false;  // true ONLY when SHUM popup / Expeditions popup / Pause menu cursor is active!
-		bool playlistExpanded = false;
+		bool interactiveMenu = false;    // true when SHUM/Jukebox popup or in-match ESC Pause menu cursor is active
 		bool hasTrack = false;
-		bool hasArmedTrack = false;
 		bool isPlaying = false;
 		bool pausedByUser = false;
 		bool yieldedFull = false;
 		bool hiddenByMenu = false;
 		float nearDistMeters = -1.0f;
 		YieldReason yieldReason = YieldReason::None;
-		std::string armedTrackTitle;
 		WalkmanConfig config;
-		std::vector<std::string> playlists;
-		std::string activePlaylist;
-		std::vector<size_t> activeIndices;
-		std::vector<TrackInfo> tracks;
-		std::set<std::string> likedRelPaths;
+		std::vector<TrackInfo> tracks;   // Single master playlist (all songs)
+		std::vector<size_t> selectedQueue; // Exact ordered queue of global indices (#1, #2, #3...) — NO shuffle!
+		size_t queueCursor = 0;          // Current index inside selectedQueue
 		size_t currentGlobalIdx = static_cast<size_t>(-1);
-		size_t selectedRow = 0;
 		PlaybackSnapshot playback;
 	};
 
@@ -68,19 +62,16 @@ namespace cw
 		void OnMatchEvent(const MatchEvent& ev, uint64_t nowMs);
 		void Tick(uint64_t nowMs, YieldStatus yield, bool& outShouldMuteAmbientMusic);
 
-		// Pure click-driven controls (NO 'H' hotkey on foot, NO movement-key conflicts!)
-		void OnSkipToNative(uint64_t nowMs);      // "Native" button inside picker — keeps vanilla music for this round
-		void OnStopAndClose();                    // '[X]' button — smooth fade-out & close
-		void PlayGlobalTrack(size_t idx, uint64_t nowMs);
+		// Pure click-driven controls (strict ordered queue — NO shuffle, NO 'H' key!)
+		void ToggleQueueTrack(size_t globalIdx, uint64_t nowMs); // Add at end (#N) or remove & renumber
+		void PlayTrackImmediate(size_t globalIdx, uint64_t nowMs); // Jump straight to song during match (adds if absent)
+		void ClearQueue(uint64_t nowMs);
+		void OnStopAndClose();                    // '[X]' button — fade out + TAKE_OFF animation + close
 		void TogglePlayPause(uint64_t nowMs);
 		void NextTrack(bool autoAdvance, uint64_t nowMs);
 		void PrevTrack(uint64_t nowMs);
 		void SetVolumePreset(int presetPct, uint64_t nowMs);
-		void ToggleShuffle(uint64_t nowMs);
-		void CycleRepeat(uint64_t nowMs);
-		void ToggleLikeGlobal(size_t idx, uint64_t nowMs);
-		void TogglePlaylistExpanded(uint64_t nowMs);
-		void SetPlaylistByName(const std::string& name, uint64_t nowMs);
+		void ToggleRepeat(uint64_t nowMs);        // ALL (loop queue) / OFF (play queue once)
 		void SeekFraction(float frac01, uint64_t nowMs);
 
 		bool IsInteractiveMenu() const { return mInteractiveMenu.load(std::memory_order_acquire); }
@@ -91,12 +82,9 @@ namespace cw
 		std::wstring GetMusicRoot() const { return mMusicRoot; }
 
 	private:
-		void RebuildPlaylistsLocked();
-		void RebuildQueueLocked(uint32_t seedOverride = 0);
-		void StartTrackNowLocked(size_t globalIdx, float fadeInSec, uint64_t nowMs);
-		void PlayQueuePosLocked(size_t pos, float fadeInSec, uint64_t nowMs);
-		void OpenMatchPickerLocked(MatchSource src, uint64_t nowMs);
-		void BeginMatchFadeOutLocked(const char* reason);
+		void StartQueuePosLocked(size_t cursor, float fadeInSec, uint64_t nowMs);
+		void BeginPutOnSequenceLocked(MatchSource src, uint64_t nowMs);
+		void BeginCloseAndTakeOffLocked(const char* reason, bool suppressReopenWhileNear);
 		void SaveConfigIfDirtyLocked(uint64_t nowMs);
 
 		std::wstring mDataDir;
@@ -108,22 +96,17 @@ namespace cw
 		std::mutex mMutex;
 		WalkmanConfig mCfg;
 		LibraryScanResult mLib;
-		std::set<std::string> mLiked;
-		std::vector<std::string> mPlaylists;
-		std::string mActivePlaylist = "All";
-		std::vector<size_t> mQueue;
+		std::vector<size_t> mSelectedQueue; // Exact user-selected order (#1 -> #2 -> #3...)
 		size_t mQueueCursor = 0;
-		size_t mSelectedRow = 0;
 		size_t mCurrentGlobalIdx = static_cast<size_t>(-1);
 
-		// Strict proximity & match lifecycle state
 		MatchSource mMatchSource = MatchSource::None;
-		size_t mArmedGlobalIdx = static_cast<size_t>(-1);
 		bool mIntroTriggered = false;
-		bool mSawLoadingAfterArm = false;
-		bool mSkippedNativeWhileNear = false;
+		bool mSawLoadingAfterNear = false;
+		bool mClosedWhileNear = false;
 		bool mMatchActiveAudio = false;
 		bool mInsideMatchMode = false;
+		uint64_t mAnimStartMs = 0;
 		uint64_t mIntroTriggerMs = 0;
 		uint64_t mMazeBlockedUntilMs = 0;
 		float mNearDistMeters = -1.0f;
@@ -136,6 +119,5 @@ namespace cw
 		std::atomic<int> mUiMode{ 0 };
 		std::atomic<int> mMatchPhase{ 0 };
 		std::atomic<bool> mInteractiveMenu{ false };
-		std::atomic<bool> mPlaylistExpanded{ false };
 	};
 }

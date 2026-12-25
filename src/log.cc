@@ -37,7 +37,7 @@ namespace cw::log
 			gFile = _wfopen(logPath, L"wb");
 			if (gFile)
 			{
-				std::fprintf(gFile, "=== ControlWalkman v0.6.0 (razzprime23, MIT License) ===\r\n");
+				std::fprintf(gFile, "=== FBC Walkman: Astral Tape Deck v0.7.0 (razzprime23, MIT License) ===\r\n");
 				std::fflush(gFile);
 			}
 		}

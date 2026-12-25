@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.6.0 ready! Strict <5m auto-open on SHUM 1/2 (except Ashtray Maze) & Jukebox ONLY; NO 'H' key; Pause opens song picker during matches.");
+		cw::log::Info("FBC Walkman: Astral Tape Deck v0.7.0 ready! Strict <5m auto PUT_ON anim -> single ordered queue (NO shuffle) on SHUM 1/2 (except Ashtray Maze) & Jukebox.");
 		return 0;
 	}
 }

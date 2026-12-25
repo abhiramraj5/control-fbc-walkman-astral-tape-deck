@@ -8,19 +8,6 @@
 
 namespace cw
 {
-	namespace
-	{
-		std::string WideToUtf8(const std::wstring& w)
-		{
-			if (w.empty()) return {};
-			int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-			if (n <= 0) return {};
-			std::string s(n, '\0');
-			WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-			return s;
-		}
-	}
-
 	WalkmanConfig LoadConfig(const std::wstring& iniPath)
 	{
 		WalkmanConfig c;
@@ -30,13 +17,12 @@ namespace cw
 			return c;
 		}
 		c.volume = std::clamp<int>(GetPrivateProfileIntW(L"Walkman", L"Volume", kVolPresetBalanced, iniPath.c_str()), 0, 100);
-		c.shuffle = GetPrivateProfileIntW(L"Walkman", L"Shuffle", 1, iniPath.c_str()) != 0;
 		int rep = GetPrivateProfileIntW(L"Walkman", L"RepeatMode", 0, iniPath.c_str());
-		c.repeat = (rep >= 0 && rep <= 2) ? static_cast<RepeatMode>(rep) : RepeatMode::All;
+		c.repeat = (rep == 1) ? RepeatMode::Off : RepeatMode::All;
 		int pb = GetPrivateProfileIntW(L"Walkman", L"PauseBehavior", 1, iniPath.c_str());
 		c.pauseBehavior = (pb >= 0 && pb <= 2) ? static_cast<PauseBehavior>(pb) : PauseBehavior::Mute;
 		c.clickSfx = GetPrivateProfileIntW(L"Walkman", L"ClickSfx", 1, iniPath.c_str()) != 0;
-		c.enableHeadphoneAnim = GetPrivateProfileIntW(L"Walkman", L"EnableHeadphoneAnim", 0, iniPath.c_str()) != 0;
+		c.enableHeadphoneAnim = GetPrivateProfileIntW(L"Walkman", L"EnableHeadphoneAnim", 1, iniPath.c_str()) != 0;
 		c.muteAmbientGameMusic = GetPrivateProfileIntW(L"Walkman", L"MuteAmbientGameMusic", 1, iniPath.c_str()) != 0;
 
 		wchar_t buf[128]{};
@@ -46,6 +32,9 @@ namespace cw
 		GetPrivateProfileStringW(L"Walkman", L"ProximityCloseMeters", L"5.8", buf, 128, iniPath.c_str());
 		const float rawClose = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 2.0, 12.0));
 		c.proximityCloseMeters = std::max(rawClose, c.proximityOpenMeters + 0.5f);
+
+		GetPrivateProfileStringW(L"Walkman", L"AnimLeadDelaySec", L"1.4", buf, 128, iniPath.c_str());
+		c.animLeadDelaySec = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 0.3, 4.0));
 
 		GetPrivateProfileStringW(L"Walkman", L"ArcadeIntroDelaySec", L"3.0", buf, 128, iniPath.c_str());
 		c.arcadeIntroDelaySec = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 0.5, 10.0));
@@ -63,10 +52,6 @@ namespace cw
 		GetPrivateProfileStringW(L"Walkman", L"MaxOutputGain", L"0.75", buf, 128, iniPath.c_str());
 		double mg = std::wcstod(buf, nullptr);
 		c.maxOutputGain = static_cast<float>(std::clamp(mg <= 0.0 ? 0.75 : mg, 0.40, 0.90));
-
-		GetPrivateProfileStringW(L"Walkman", L"LastPlaylist", L"All", buf, 128, iniPath.c_str());
-		std::string lp = WideToUtf8(buf);
-		if (!lp.empty()) c.lastPlaylist = lp;
 		return c;
 	}
 
@@ -74,36 +59,35 @@ namespace cw
 	{
 		char buf[1280]{};
 		int n = std::snprintf(buf, sizeof(buf),
-			"; FBC Walkman: Astral Tape Deck (ControlWalkman v0.6.0) - razzprime23 (MIT License)\r\n"
+			"; FBC Walkman: Astral Tape Deck v0.7.0 (razzprime23, MIT License)\r\n"
 			"; STRICTLY exclusive to SHUM 1, SHUM 2 (all arcade modes EXCEPT Ashtray Maze), and Jukebox (Expeditions)\r\n"
-			"; No 'H' hotkey on foot — auto-opens ONLY within 5m of SHUM 1/2 or Jukebox, and in Pause during a match!\r\n"
-			"; Drop your own .mp3/.flac/.wav/.ogg/.m4a songs into plugins\\ControlWalkman\\Music\\<Playlist>\\\r\n"
+			"; Strict ordered queue (NO shuffle!). Auto-plays Walkman animation + opens picker ONLY within 5m!\r\n"
+			"; Drop your own .mp3/.flac/.wav/.ogg/.m4a songs into plugins\\ControlWalkman\\Music\\<AnyFolder>\\\r\n"
 			"[Walkman]\r\n"
 			"; Recommended SFX-safe volume presets: Quiet=35, Balanced=55 (default), Loud=75\r\n"
 			"Volume=%d\r\n"
-			"Shuffle=%d\r\n"
+			"; RepeatMode: 0 = Loop selected queue (All), 1 = Play queue once (Off)\r\n"
 			"RepeatMode=%d\r\n"
-			"; Proximity auto-open/close distance in meters (SHUM 1/2 & Jukebox ONLY)\r\n"
 			"ProximityOpenMeters=%.1f\r\n"
 			"ProximityCloseMeters=%.1f\r\n"
-			"; Wait time after SHUM intro triggers so arcade music finishes before custom song fades in\r\n"
+			"; Put-on Walkman animation lead time before opening the song queue picker\r\n"
+			"AnimLeadDelaySec=%.1f\r\n"
 			"ArcadeIntroDelaySec=%.1f\r\n"
 			"FadeInSec=%.1f\r\n"
 			"FadeOutSec=%.1f\r\n"
 			"; PauseBehavior: 0 = Duck25, 1 = Mute, 2 = KeepFull\r\n"
 			"PauseBehavior=%d\r\n"
 			"ClickSfx=%d\r\n"
+			"; Stage 2B-2 live Walkman put-on / take-off animation (1=ON w/ safe fallback, 0=click SFX only)\r\n"
 			"EnableHeadphoneAnim=%d\r\n"
 			"MuteAmbientGameMusic=%d\r\n"
-			"; Headroom cap protecting dodge/shield/evade/levitate/pickup SFX (0.40..0.90, default 0.75)\r\n"
 			"MaxOutputGain=%.2f\r\n"
-			"OverlayScale=%.2f\r\n"
-			"LastPlaylist=%s\r\n",
+			"OverlayScale=%.2f\r\n",
 			std::clamp(c.volume, 0, 100),
-			c.shuffle ? 1 : 0,
-			static_cast<int>(c.repeat),
+			(c.repeat == RepeatMode::Off) ? 1 : 0,
 			std::clamp(static_cast<double>(c.proximityOpenMeters), 1.5, 10.0),
 			std::clamp(static_cast<double>(std::max(c.proximityCloseMeters, c.proximityOpenMeters + 0.5f)), 2.0, 12.0),
+			std::clamp(static_cast<double>(c.animLeadDelaySec), 0.3, 4.0),
 			std::clamp(static_cast<double>(c.arcadeIntroDelaySec), 0.5, 10.0),
 			std::clamp(static_cast<double>(c.fadeInSec), 0.2, 5.0),
 			std::clamp(static_cast<double>(c.fadeOutSec), 0.2, 5.0),
@@ -112,8 +96,7 @@ namespace cw
 			c.enableHeadphoneAnim ? 1 : 0,
 			c.muteAmbientGameMusic ? 1 : 0,
 			std::clamp(static_cast<double>(c.maxOutputGain), 0.40, 0.90),
-			std::clamp(static_cast<double>(c.overlayScale), 0.75, 1.75),
-			c.lastPlaylist.empty() ? "All" : c.lastPlaylist.c_str());
+			std::clamp(static_cast<double>(c.overlayScale), 0.75, 1.75));
 		if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) return false;
 
 		HANDLE h = CreateFileW(iniPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

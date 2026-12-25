@@ -167,3 +167,38 @@ FBC WALKMAN: ASTRAL TAPE DECK v0.6.0 - VIDEO AUDIT FIXES & <5M PROXIMITY ENGINE
    - If saved LastPlaylist=Liked is empty, defaults cleanly to All so songs
      always display right away.
 ================================================================================
+
+
+================================================================================
+FBC WALKMAN: ASTRAL TAPE DECK v0.7.0 - LIVE ANIMATION & ORDERED QUEUE ENGINE
+================================================================================
+1. Why Songs Were Playing Out of Order Before:
+   - Earlier versions defaulted Shuffle=1 and only armed 1 single track before
+     advancing through a shuffled list.
+   - Fix: Removed Shuffle completely and replaced multi-tab playlists with ONE
+     clean single master playlist featuring numbered queue badges (1, 2, 3...).
+     Selected songs play strictly in exact click order (#1 -> #2 -> #3, Loop:
+     ALL or OFF). Empty queue leaves native game audio untouched.
+
+2. Automatic Put-On / Take-Off Walkman Animation (<5m & Close/Match End):
+   - Uses exact disassembled puppet_rmdwin10_f.dll ABI (hidden rdx
+     MixerSourceHandle return, category=2 external clip slot, ClipSampler
+     sampleChannels, setSourceWeight envelope, freeSource on finish/cancel,
+     strictly on Mixer::evaluatePostPhysics animation thread).
+   - Walking <= 5.0m to SHUM 1/2 or Jukebox triggers PUT_ON first, then opens
+     the sleek Ordered Queue picker after the animation finishes (~1.4s).
+   - Clicking [X], walking >= 5.8m away, dying, or returning to menu triggers
+     TAKE_OFF and closes cleanly.
+   - Honest 3D headset note: Jesse has 0/16 pre-built headset sockets outside
+     Ashtray Maze and coregame_rmdwin10_f.dll does not export spawnEntity or
+     attachEntity, so v0.7.0 safely plays the real upper-body Walkman gesture
+     (with cassette click fallback) without risking .rmdp edits or CTDs.
+
+3. Upgraded Sleek Glass Queue UI (388x492 Card + 336x52 Pill):
+   - Obsidian glass with crimson FBC accent strip, subtle header sheen,
+     spinning cassette reels, 5-bar pre-volume EQ, Clear button, Loop ALL/OFF,
+     Quiet/Balanced*/Loud SFX-safe presets (no slider), numbered queue badges,
+     and slim PLAYING 1/3 (ESC: Queue) combat pill.
+   - Zero 'H' key, zero outer-area popups, RECT-scoped mouse isolation,
+     Ashtray Maze double-locked untouched.
+================================================================================
