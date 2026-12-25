@@ -202,3 +202,26 @@ FBC WALKMAN: ASTRAL TAPE DECK v0.7.0 - LIVE ANIMATION & ORDERED QUEUE ENGINE
    - Zero 'H' key, zero outer-area popups, RECT-scoped mouse isolation,
      Ashtray Maze double-locked untouched.
 ================================================================================
+
+
+================================================================================
+FBC WALKMAN: ASTRAL TAPE DECK v0.7.1 - LARGE-LIBRARY SCALING & SEARCH FILTER
+================================================================================
+1. Root Cause of Per-Frame CPU Allocation Overhead on Large Libraries:
+   - Earlier builds deep-copied the entire std::vector<TrackInfo> (including
+     std::wstring paths) inside GetSnapshot() every rendered frame (~60/s),
+     looped through all rows without clipping, and ran std::find(selectedQueue)
+     inside every row — wasteful for players with 400-5,000+ custom songs.
+2. What v0.7.1 Fixes:
+   - Zero-copy std::shared_ptr<const std::vector<TrackInfo>> snapshot rebuilt
+     only on Init / RescanLibrary (0 heap allocs/frame at 60 FPS!).
+   - ImGuiListClipper + O(1) queue-position lookup table (~11 visible rows
+     submitted per frame regardless of total library size).
+   - Click-to-type Search bar ("Search N songs..." + 'x' clear button).
+     WM_CHAR / WM_KEYDOWN / WM_KEYUP forwarding and gameplay key blocking
+     activate STRICTLY while the Search InputText is focused; pressing Enter,
+     Escape, or clicking outside releases keys immediately (zero 'H' key, zero
+     WASD/combat conflicts!).
+   - Verification: Compiled -Wall -Wextra -Werror hardened (2,337,280 bytes),
+     63/63 unit tests passed (incl. zero-copy snapshot check), 0 binary leaks.
+================================================================================

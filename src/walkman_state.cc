@@ -26,6 +26,7 @@ namespace cw
 			mAudio->SetMaxOutputGain(mCfg.maxOutputGain);
 		}
 		mLib = ScanMusicLibrary(mMusicRoot);
+		mTracksPtr = std::make_shared<const std::vector<TrackInfo>>(mLib.tracks);
 		return true;
 	}
 
@@ -41,6 +42,7 @@ namespace cw
 	{
 		std::lock_guard<std::mutex> lk(mMutex);
 		mLib = ScanMusicLibrary(mMusicRoot);
+		mTracksPtr = std::make_shared<const std::vector<TrackInfo>>(mLib.tracks);
 		mSelectedQueue.clear();
 		mQueueCursor = 0;
 		mCurrentGlobalIdx = static_cast<size_t>(-1);
@@ -443,7 +445,7 @@ namespace cw
 		s.matchSource = mMatchSource;
 		s.interactiveMenu = mInteractiveMenu.load(std::memory_order_acquire);
 		s.config = mCfg;
-		s.tracks = mLib.tracks;
+		s.tracks = mTracksPtr;
 		s.selectedQueue = mSelectedQueue;
 		s.queueCursor = mQueueCursor;
 		s.currentGlobalIdx = mCurrentGlobalIdx;

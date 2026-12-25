@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -45,7 +46,7 @@ namespace cw
 		float nearDistMeters = -1.0f;
 		YieldReason yieldReason = YieldReason::None;
 		WalkmanConfig config;
-		std::vector<TrackInfo> tracks;   // Single master playlist (all songs)
+		std::shared_ptr<const std::vector<TrackInfo>> tracks; // Zero-copy immutable snapshot (single master playlist)
 		std::vector<size_t> selectedQueue; // Exact ordered queue of global indices (#1, #2, #3...) — NO shuffle!
 		size_t queueCursor = 0;          // Current index inside selectedQueue
 		size_t currentGlobalIdx = static_cast<size_t>(-1);
@@ -96,6 +97,7 @@ namespace cw
 		std::mutex mMutex;
 		WalkmanConfig mCfg;
 		LibraryScanResult mLib;
+		std::shared_ptr<const std::vector<TrackInfo>> mTracksPtr; // Rebuilt only on Init/Rescan (0 allocs/frame!)
 		std::vector<size_t> mSelectedQueue; // Exact user-selected order (#1 -> #2 -> #3...)
 		size_t mQueueCursor = 0;
 		size_t mCurrentGlobalIdx = static_cast<size_t>(-1);

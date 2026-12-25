@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -38,6 +39,13 @@ namespace cw::hud
 		bool gLastMutedSent = false;
 		std::atomic<LONG> gRectL{ 0 }, gRectT{ 0 }, gRectR{ 0 }, gRectB{ 0 };
 		std::atomic<bool> gRectValid{ false };
+		std::atomic<bool> gSearchTyping{ false }; // true ONLY while Search InputText is focused (blocks game keys cleanly!)
+		char gSearchBuf[128]{};
+		std::string gSearchPrevLower;
+		const std::vector<TrackInfo>* gLastTracksPtr = nullptr;
+		size_t gLastTracksCount = 0;
+		std::vector<size_t> gFilteredIndices;
+		std::vector<size_t> gQueuePosByIdx;
 		double gStartTimeSec = 0.0;
 		uintptr_t gSelfStart = 0;
 		uintptr_t gSelfEnd = 0;
@@ -162,6 +170,39 @@ namespace cw::hud
 			        msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL);
 		}
 
+		std::string ToLowerAscii(const std::string& s)
+		{
+			std::string out;
+			out.reserve(s.size());
+			for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+			return out;
+		}
+
+		void RebuildFilteredIndices(const std::vector<TrackInfo>& tracks)
+		{
+			std::string q = ToLowerAscii(std::string(gSearchBuf));
+			if (&tracks == gLastTracksPtr && tracks.size() == gLastTracksCount && q == gSearchPrevLower)
+				return;
+			gLastTracksPtr = &tracks;
+			gLastTracksCount = tracks.size();
+			gSearchPrevLower = std::move(q);
+			gFilteredIndices.clear();
+			gFilteredIndices.reserve(tracks.size());
+			if (gSearchPrevLower.empty())
+			{
+				for (size_t i = 0; i < tracks.size(); ++i) gFilteredIndices.push_back(i);
+			}
+			else
+			{
+				for (size_t i = 0; i < tracks.size(); ++i)
+				{
+					const std::string tl = ToLowerAscii(tracks[i].title);
+					if (tl.find(gSearchPrevLower) != std::string::npos)
+						gFilteredIndices.push_back(i);
+				}
+			}
+		}
+
 		void LoadUnicodeFonts(ImGuiIO& io)
 		{
 			wchar_t winDir[MAX_PATH]{};
@@ -231,46 +272,49 @@ namespace cw::hud
 			{
 				// Build minimal glyph range strictly for CJK / bracket / symbol codepoints present in the scanned library!
 				const auto libSnap = gCtrl->GetSnapshot();
-				std::string allCjkUtf8;
-				bool needCjk = false;
-				for (const auto& tr : libSnap.tracks)
+				if (libSnap.tracks)
 				{
-					const std::string& t = tr.title;
-					for (size_t i = 0; i < t.size(); )
+					std::string allCjkUtf8;
+					bool needCjk = false;
+					for (const auto& tr : *libSnap.tracks)
 					{
-						const unsigned char c0 = static_cast<unsigned char>(t[i]);
-						uint32_t cp = c0;
-						size_t len = 1;
-						if ((c0 & 0xE0) == 0xC0 && i + 1 < t.size()) { len = 2; cp = ((c0 & 0x1Fu) << 6) | (t[i + 1] & 0x3Fu); }
-						else if ((c0 & 0xF0) == 0xE0 && i + 2 < t.size()) { len = 3; cp = ((c0 & 0x0Fu) << 12) | ((t[i + 1] & 0x3Fu) << 6) | (t[i + 2] & 0x3Fu); }
-						else if ((c0 & 0xF8) == 0xF0 && i + 3 < t.size()) { len = 4; cp = ((c0 & 0x07u) << 18) | ((t[i + 1] & 0x3Fu) << 12) | ((t[i + 2] & 0x3Fu) << 6) | (t[i + 3] & 0x3Fu); }
-						if ((cp >= 0x2E80u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) || (cp >= 0xFF00u && cp <= 0xFFEFu))
+						const std::string& t = tr.title;
+						for (size_t i = 0; i < t.size(); )
 						{
-							allCjkUtf8.append(t, i, len);
-							needCjk = true;
+							const unsigned char c0 = static_cast<unsigned char>(t[i]);
+							uint32_t cp = c0;
+							size_t len = 1;
+							if ((c0 & 0xE0) == 0xC0 && i + 1 < t.size()) { len = 2; cp = ((c0 & 0x1Fu) << 6) | (t[i + 1] & 0x3Fu); }
+							else if ((c0 & 0xF0) == 0xE0 && i + 2 < t.size()) { len = 3; cp = ((c0 & 0x0Fu) << 12) | ((t[i + 1] & 0x3Fu) << 6) | (t[i + 2] & 0x3Fu); }
+							else if ((c0 & 0xF8) == 0xF0 && i + 3 < t.size()) { len = 4; cp = ((c0 & 0x07u) << 18) | ((t[i + 1] & 0x3Fu) << 12) | ((t[i + 2] & 0x3Fu) << 6) | (t[i + 3] & 0x3Fu); }
+							if ((cp >= 0x2E80u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) || (cp >= 0xFF00u && cp <= 0xFFEFu))
+							{
+								allCjkUtf8.append(t, i, len);
+								needCjk = true;
+							}
+							i += len;
 						}
-						i += len;
 					}
-				}
-				if (needCjk)
-				{
-					const char* cjkCandidates[] = { "YuGothR.ttc", "msyh.ttc", "msgothic.ttc", "malgun.ttf" };
-					for (const char* cf : cjkCandidates)
+					if (needCjk)
 					{
-						char cjkPath[MAX_PATH]{};
-						std::snprintf(cjkPath, sizeof(cjkPath), "%ls\\Fonts\\%s", winDir, cf);
-						if (GetFileAttributesA(cjkPath) != INVALID_FILE_ATTRIBUTES)
+						const char* cjkCandidates[] = { "YuGothR.ttc", "msyh.ttc", "msgothic.ttc", "malgun.ttf" };
+						for (const char* cf : cjkCandidates)
 						{
-							ImFontGlyphRangesBuilder cb;
-							cb.AddText(allCjkUtf8.c_str());
-							cb.BuildRanges(&gCjkGlyphRanges);
-							ImFontConfig ccfg;
-							ccfg.MergeMode = true;
-							ccfg.FontNo = 0;
-							ccfg.OversampleH = 1;
-							ccfg.OversampleV = 1;
-							mergedCjk = (io.Fonts->AddFontFromFileTTF(cjkPath, 16.0f, &ccfg, gCjkGlyphRanges.Data) != nullptr);
-							if (mergedCjk) break;
+							char cjkPath[MAX_PATH]{};
+							std::snprintf(cjkPath, sizeof(cjkPath), "%ls\\Fonts\\%s", winDir, cf);
+							if (GetFileAttributesA(cjkPath) != INVALID_FILE_ATTRIBUTES)
+							{
+								ImFontGlyphRangesBuilder cb;
+								cb.AddText(allCjkUtf8.c_str());
+								cb.BuildRanges(&gCjkGlyphRanges);
+								ImFontConfig ccfg;
+								ccfg.MergeMode = true;
+								ccfg.FontNo = 0;
+								ccfg.OversampleH = 1;
+								ccfg.OversampleV = 1;
+								mergedCjk = (io.Fonts->AddFontFromFileTTF(cjkPath, 16.0f, &ccfg, gCjkGlyphRanges.Data) != nullptr);
+								if (mergedCjk) break;
+							}
 						}
 					}
 				}
@@ -437,16 +481,24 @@ namespace cw::hud
 			return gOrigSetCursorPos(x, y);
 		}
 
-		// Blocks Control from reading mouse clicks ONLY when hovering inside our top-right card!
+		// Blocks Control from reading mouse clicks while hovering inside our card,
+		// AND blocks game keyboard keys strictly while typing in the click-to-focus Search box!
 		SHORT WINAPI HookGetAsyncKeyState(int vKey)
 		{
-			if (gCtrl && gCtrl->IsInteractiveMenu() && IsCursorInsideOverlay(gGameHwnd) &&
+			const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+			const bool isExternal = !(gSelfStart && caller >= gSelfStart && caller < gSelfEnd);
+			if (isExternal && gSearchTyping.load(std::memory_order_acquire))
+			{
+				const bool isMouse = (vKey == VK_LBUTTON || vKey == VK_RBUTTON || vKey == VK_MBUTTON ||
+				                      vKey == VK_XBUTTON1 || vKey == VK_XBUTTON2);
+				if (!isMouse)
+					return 0;
+			}
+			if (isExternal && gCtrl && gCtrl->IsInteractiveMenu() && IsCursorInsideOverlay(gGameHwnd) &&
 				(vKey == VK_LBUTTON || vKey == VK_RBUTTON || vKey == VK_MBUTTON ||
 				 vKey == VK_XBUTTON1 || vKey == VK_XBUTTON2))
 			{
-				const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-				if (!(gSelfStart && caller >= gSelfStart && caller < gSelfEnd))
-					return 0;
+				return 0;
 			}
 			return gOrigGetAsyncKeyState(vKey);
 		}
@@ -455,7 +507,14 @@ namespace cw::hud
 		{
 			if (gCtrl && gImGuiInit)
 			{
-				// ZERO keyboard hooks! No 'H' on foot, no WASD/Arrows/F/ESC/Tab interference!
+				// Pass typing messages to ImGui STRICTLY when the user clicked into the Search box!
+				if (gSearchTyping.load(std::memory_order_acquire) && gCtrl->IsInteractiveMenu() &&
+					(msg == WM_CHAR || msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
+				{
+					ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
+					return 0;
+				}
+				// ZERO global keyboard hooks! No 'H' on foot, no WASD/Arrows/F/ESC/Tab interference!
 				if (gCtrl->IsInteractiveMenu() && IsMouseMsg(msg))
 				{
 					ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
@@ -603,9 +662,12 @@ namespace cw::hud
 			if (snap.hiddenByMenu || snap.uiMode == WalkmanUiMode::Off)
 			{
 				gRectValid.store(false, std::memory_order_release);
+				gSearchTyping.store(false, std::memory_order_release);
 				io.MouseDrawCursor = false;
 				return;
 			}
+			static const std::vector<TrackInfo> kEmptyTracks;
+			const std::vector<TrackInfo>& tracks = snap.tracks ? *snap.tracks : kEmptyTracks;
 
 			// Never draw a double cursor (Control's SHUM/Expeditions/Pause menu already shows its own cursor!).
 			io.MouseDrawCursor = false;
@@ -632,6 +694,7 @@ namespace cw::hud
 			if (snap.uiMode == WalkmanUiMode::PlayingMinimized)
 			{
 				gRectValid.store(false, std::memory_order_release);
+				gSearchTyping.store(false, std::memory_order_release);
 				const float pw = 336.0f * s, ph = 52.0f * s;
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_pill", nullptr, wf))
@@ -650,8 +713,8 @@ namespace cw::hud
 					std::string title;
 					if (snap.matchPhase == MatchPhase::BlockedMaze) title = "Ashtray Maze (Native Audio)";
 					else if (snap.hasTrack) title = snap.playback.currentTrack.title;
-					else if (!snap.selectedQueue.empty() && snap.selectedQueue[0] < snap.tracks.size())
-						title = snap.tracks[snap.selectedQueue[0]].title;
+					else if (!snap.selectedQueue.empty() && snap.selectedQueue[0] < tracks.size())
+						title = tracks[snap.selectedQueue[0]].title;
 					else title = "Queue Ready";
 
 					DrawMarqueeText(ImVec2(wp.x + 56 * s, wp.y + 8 * s), pw - 106 * s, title.c_str(),
@@ -710,11 +773,11 @@ namespace cw::hud
 					}
 					else if (snap.nearDistMeters >= 0.0f && snap.matchPhase == MatchPhase::SelectQueue)
 					{
-						ImGui::Text("%s  %.1fm  |  %zu songs", MatchSourceTag(snap.matchSource), snap.nearDistMeters, snap.tracks.size());
+						ImGui::Text("%s  %.1fm  |  %zu songs", MatchSourceTag(snap.matchSource), snap.nearDistMeters, tracks.size());
 					}
 					else
 					{
-						ImGui::Text("%s  |  %zu songs", MatchSourceTag(snap.matchSource), snap.tracks.size());
+						ImGui::Text("%s  |  %zu songs", MatchSourceTag(snap.matchSource), tracks.size());
 					}
 					ImGui::PopStyleColor();
 
@@ -768,8 +831,8 @@ namespace cw::hud
 					if (ImGui::Button("Loud##cw_vl", ImVec2(82 * s, 25 * s))) gCtrl->SetVolumePreset(kVolPresetLoud, nowMs);
 					if (isLoud) ImGui::PopStyleColor();
 
-					// Ordered Queue Summary Strip
-					ImGui::SetCursorPos(ImVec2(12 * s, 148 * s));
+					// Ordered Queue Summary Strip + Click-to-Type Search Bar (scales effortlessly to 477+ / 5000+ songs!)
+					ImGui::SetCursorPos(ImVec2(12 * s, 146 * s));
 					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.80f, 0.86f, 1.0f));
 					if (snap.selectedQueue.empty())
 						ImGui::TextUnformatted("Tap songs below in exact order (NO shuffle)");
@@ -777,45 +840,77 @@ namespace cw::hud
 						ImGui::Text("ORDER QUEUE: %zu selected  (plays #1 -> #%zu)", snap.selectedQueue.size(), snap.selectedQueue.size());
 					ImGui::PopStyleColor();
 
-					ImGui::SetCursorPosY(170 * s);
+					ImGui::SetCursorPos(ImVec2(12 * s, 166 * s));
+					ImGui::SetNextItemWidth(pw - 56 * s);
+					char searchHint[48]{};
+					std::snprintf(searchHint, sizeof(searchHint), "Search %zu songs...", tracks.size());
+					ImGui::InputTextWithHint("##cw_search", searchHint, gSearchBuf, sizeof(gSearchBuf), ImGuiInputTextFlags_AutoSelectAll);
+					const bool searchActive = snap.interactiveMenu && ImGui::IsItemActive();
+					gSearchTyping.store(searchActive, std::memory_order_release);
+					ImGui::SameLine(0, 4 * s);
+					if (ImGui::Button("x##cw_sclr", ImVec2(28 * s, 22 * s)))
+						gSearchBuf[0] = '\0';
+
+					ImGui::SetCursorPosY(194 * s);
 					ImGui::Separator();
 
-					// SINGLE Master Scrollable Song List with numbered queue badges (1, 2, 3...)
-					ImGui::BeginChild("##cw_list", ImVec2(0, 286 * s), false);
-					if (snap.tracks.empty())
+					// O(Q) queue position map + cached filter + ImGuiListClipper (O(1) visible rows/frame!)
+					RebuildFilteredIndices(tracks);
+					if (gQueuePosByIdx.size() < tracks.size())
+						gQueuePosByIdx.resize(tracks.size(), 0);
+					std::fill(gQueuePosByIdx.begin(), gQueuePosByIdx.end(), 0);
+					for (size_t qi = 0; qi < snap.selectedQueue.size(); ++qi)
+					{
+						const size_t gi = snap.selectedQueue[qi];
+						if (gi < gQueuePosByIdx.size()) gQueuePosByIdx[gi] = qi + 1;
+					}
+
+					ImGui::BeginChild("##cw_list", ImVec2(0, 260 * s), false);
+					if (tracks.empty())
 					{
 						ImGui::TextWrapped("No songs found.\nDrop .mp3/.flac/.wav/.ogg/.m4a into:\nplugins\\ControlWalkman\\Music\\My_Playlist\\");
 					}
+					else if (gFilteredIndices.empty())
+					{
+						ImGui::TextWrapped("No songs match '%s'. Click 'x' to clear filter.", gSearchBuf);
+					}
 					else
 					{
-						for (size_t gi = 0; gi < snap.tracks.size(); ++gi)
+						ImGuiListClipper clipper;
+						clipper.Begin(static_cast<int>(gFilteredIndices.size()));
+						while (clipper.Step())
 						{
-							const auto& tr = snap.tracks[gi];
-							const auto qIt = std::find(snap.selectedQueue.begin(), snap.selectedQueue.end(), gi);
-							const bool inQueue = (qIt != snap.selectedQueue.end());
-							const size_t qPos = inQueue ? (static_cast<size_t>(qIt - snap.selectedQueue.begin()) + 1) : 0;
-							const bool isCur = (gi == snap.currentGlobalIdx && snap.matchPhase == MatchPhase::PlayingInMatch);
-
-							char badge[16]{};
-							if (inQueue) std::snprintf(badge, sizeof(badge), "%zu", qPos);
-							else std::snprintf(badge, sizeof(badge), "+");
-
-							if (inQueue) ImGui::PushStyleColor(ImGuiCol_Button, isCur ? ImVec4(0.95f, 0.25f, 0.25f, 1.0f) : ImVec4(0.72f, 0.16f, 0.16f, 0.94f));
-							if (ImGui::Button((std::string(badge) + "##q" + std::to_string(gi)).c_str(), ImVec2(32 * s, 24 * s)))
-								gCtrl->ToggleQueueTrack(gi, nowMs);
-							if (inQueue) ImGui::PopStyleColor();
-
-							ImGui::SameLine(0, 6 * s);
-							std::string label = std::string(isCur ? "> " : "") + TruncateUtf8(tr.title, 34);
-							if (isCur) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.86f, 0.20f, 0.20f, 0.55f));
-							if (ImGui::Selectable((label + "##tr" + std::to_string(gi)).c_str(), isCur || inQueue, 0, ImVec2(0, 24 * s)))
+							for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
 							{
-								if (snap.matchPhase == MatchPhase::PlayingInMatch)
-									gCtrl->PlayTrackImmediate(gi, nowMs);
-								else
+								const size_t gi = gFilteredIndices[static_cast<size_t>(row)];
+								const auto& tr = tracks[gi];
+								const size_t qPos = gQueuePosByIdx[gi];
+								const bool inQueue = (qPos > 0);
+								const bool isCur = (gi == snap.currentGlobalIdx && snap.matchPhase == MatchPhase::PlayingInMatch);
+
+								char badge[24]{};
+								if (inQueue) std::snprintf(badge, sizeof(badge), "%zu##q%zu", qPos, gi);
+								else std::snprintf(badge, sizeof(badge), "+##q%zu", gi);
+
+								if (inQueue) ImGui::PushStyleColor(ImGuiCol_Button, isCur ? ImVec4(0.95f, 0.25f, 0.25f, 1.0f) : ImVec4(0.72f, 0.16f, 0.16f, 0.94f));
+								if (ImGui::Button(badge, ImVec2(32 * s, 24 * s)))
 									gCtrl->ToggleQueueTrack(gi, nowMs);
+								if (inQueue) ImGui::PopStyleColor();
+
+								ImGui::SameLine(0, 6 * s);
+								char labelBuf[192]{};
+								const std::string tShort = TruncateUtf8(tr.title, 34);
+								std::snprintf(labelBuf, sizeof(labelBuf), "%s%s##tr%zu", isCur ? "> " : "", tShort.c_str(), gi);
+								if (isCur) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.86f, 0.20f, 0.20f, 0.55f));
+								if (ImGui::Selectable(labelBuf, isCur || inQueue, 0, ImVec2(0, 24 * s)))
+								{
+									if (snap.matchPhase == MatchPhase::PlayingInMatch)
+										gCtrl->PlayTrackImmediate(gi, nowMs);
+									else
+										gCtrl->ToggleQueueTrack(gi, nowMs);
+								}
+								if (isCur) ImGui::PopStyleColor();
 							}
-							if (isCur) ImGui::PopStyleColor();
 						}
 					}
 					ImGui::EndChild();

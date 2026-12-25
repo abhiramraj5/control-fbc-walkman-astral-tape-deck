@@ -118,6 +118,8 @@ int main()
 	ctrl.ToggleQueueTrack(0, 2700);
 	ctrl.ToggleQueueTrack(1, 2800);
 	auto snap = ctrl.GetSnapshot();
+	auto snap2 = ctrl.GetSnapshot();
+	CHECK(snap.tracks && snap.tracks->size() == 3 && snap.tracks.get() == snap2.tracks.get(), "Zero-copy shared_ptr tracks snapshot");
 	CHECK(snap.selectedQueue.size() == 3 && snap.selectedQueue[0] == 2 && snap.selectedQueue[1] == 0 && snap.selectedQueue[2] == 1, "Exact click order #1=2, #2=0, #3=1 (NO shuffle!)");
 	ctrl.ToggleQueueTrack(0, 2900);
 	snap = ctrl.GetSnapshot();
@@ -178,6 +180,6 @@ int main()
 	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::BlockedMaze && !muteBg, "Ashtray Maze yields full & leaves native audio unmuted");
 
 	fs::remove_all(tmpRoot, ec);
-	std::cout << "[ALL " << gPassed << " FBC WALKMAN v0.7.0 UNIT TESTS PASSED]\n";
+	std::cout << "[ALL " << gPassed << " FBC WALKMAN v0.7.1 UNIT TESTS PASSED]\n";
 	return 0;
 }
