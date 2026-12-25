@@ -36,7 +36,8 @@ namespace cw::hud
 		std::atomic<bool> gTerminating{ false };
 		bool gImGuiInit = false;
 		bool gLastMutedSent = false;
-		bool gPrevCombo = false;
+		std::atomic<LONG> gRectL{ 0 }, gRectT{ 0 }, gRectR{ 0 }, gRectB{ 0 };
+		std::atomic<bool> gRectValid{ false };
 		double gStartTimeSec = 0.0;
 		uintptr_t gSelfStart = 0;
 		uintptr_t gSelfEnd = 0;
@@ -401,10 +402,23 @@ namespace cw::hud
 			return SUCCEEDED(hr);
 		}
 
+		bool IsCursorInsideOverlay(HWND hwnd)
+		{
+			if (!gRectValid.load(std::memory_order_acquire) || !hwnd) return false;
+			POINT pt{};
+			if (!GetCursorPos(&pt)) return false;
+			if (!ScreenToClient(hwnd, &pt)) return false;
+			return (pt.x >= gRectL.load(std::memory_order_relaxed) &&
+			        pt.x <= gRectR.load(std::memory_order_relaxed) &&
+			        pt.y >= gRectT.load(std::memory_order_relaxed) &&
+			        pt.y <= gRectB.load(std::memory_order_relaxed));
+		}
+
 		UINT WINAPI HookGetRawInputData(HRAWINPUT hRaw, UINT cmd, LPVOID pData, PUINT pcbSize, UINT cbHeader)
 		{
 			UINT res = gOrigRawInput(hRaw, cmd, pData, pcbSize, cbHeader);
-			if (gCtrl && gCtrl->IsPointerMode() && cmd == RID_INPUT && pData && res > 0 && res != static_cast<UINT>(-1))
+			if (gCtrl && gCtrl->IsInteractiveMenu() && IsCursorInsideOverlay(gGameHwnd) &&
+				cmd == RID_INPUT && pData && res > 0 && res != static_cast<UINT>(-1))
 			{
 				auto* ri = reinterpret_cast<RAWINPUT*>(pData);
 				if (ri->header.dwType == RIM_TYPEMOUSE)
@@ -420,14 +434,13 @@ namespace cw::hud
 
 		BOOL WINAPI HookSetCursorPos(int x, int y)
 		{
-			if (gCtrl && gCtrl->IsPointerMode()) return TRUE;
 			return gOrigSetCursorPos(x, y);
 		}
 
-		// Blocks Control's input_rmdwin10_f.dll from reading mouse fire/aim buttons while clicking the Music Player!
+		// Blocks Control from reading mouse clicks ONLY when hovering inside our top-right card!
 		SHORT WINAPI HookGetAsyncKeyState(int vKey)
 		{
-			if (gCtrl && gCtrl->IsPointerMode() &&
+			if (gCtrl && gCtrl->IsInteractiveMenu() && IsCursorInsideOverlay(gGameHwnd) &&
 				(vKey == VK_LBUTTON || vKey == VK_RBUTTON || vKey == VK_MBUTTON ||
 				 vKey == VK_XBUTTON1 || vKey == VK_XBUTTON2))
 			{
@@ -442,64 +455,16 @@ namespace cw::hud
 		{
 			if (gCtrl && gImGuiInit)
 			{
-				const auto snap = gCtrl->GetSnapshot();
-				const bool activePointer = snap.pointerMode && !snap.hiddenByMenu;
-				const bool pickerOpen = (snap.uiMode == WalkmanUiMode::PickerOpen) && !snap.hiddenByMenu;
-
-				if (activePointer)
+				// ZERO keyboard hooks! No 'H' on foot, no WASD/Arrows/F/ESC/Tab interference!
+				if (gCtrl->IsInteractiveMenu() && IsMouseMsg(msg))
 				{
 					ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
-					// Swallow ALL mouse events while interacting with the Music Player so the Service Weapon NEVER fires!
-					if (IsMouseMsg(msg))
-						return 0;
-				}
-
-				if (msg == WM_KEYDOWN && !(lp & (1 << 30)))
-				{
-					const uint64_t now = GetTickCount64();
-					const int vk = static_cast<int>(wp);
-					if (vk == snap.config.toggleKeyVk)
-					{
-						if (GetKeyState(VK_SHIFT) & 0x8000) { gCtrl->OnStopAndClose(); return 0; }
-						if (!snap.hiddenByMenu) { gCtrl->OnToggleHotkey(now); return 0; }
-					}
-					if (pickerOpen)
-					{
-						// ZERO character-movement or combat keys intercepted:
-						// Arrows, WASD, Space, Enter, R (Reload), C (Crouch), F (Interact), and F1-F12 remain 100% native to Control!
-						if (vk == snap.config.stopKeyVk) { gCtrl->OnStopAndClose(); return 0; }
-						if (vk == 'U') { gCtrl->RescanLibrary(); return 0; }
-						if (vk == VK_TAB) { gCtrl->CyclePlaylist(+1); return 0; }
-						if (vk == 'L') { gCtrl->ToggleLikeSelected(now); return 0; }
-						if (vk == 'M') { gCtrl->SetPointerMode(!snap.pointerMode); return 0; }
-						if (vk == 'N' || vk == VK_NEXT) { gCtrl->NextTrack(false, now); return 0; }
-						if (vk == 'P' || vk == VK_PRIOR) { gCtrl->PrevTrack(now); return 0; }
-						if (vk == VK_BACK) { gCtrl->OnToggleMinimize(now); return 0; }
-					}
-				}
-				if (pickerOpen && (msg == WM_KEYUP || msg == WM_CHAR))
-				{
-					const int vk = static_cast<int>(wp);
-					if (vk == snap.config.toggleKeyVk || vk == snap.config.stopKeyVk || vk == VK_TAB)
+					// RECT-scoped swallow: clicking Crowd Control / Deadline / Resume / Options works 100% natively!
+					if (IsCursorInsideOverlay(hwnd))
 						return 0;
 				}
 			}
 			return CallWindowProcW(gOrigWndProc, hwnd, msg, wp, lp);
-		}
-
-		void PollGamepadCombo()
-		{
-			if (!gCtrl) return;
-			const auto snap = gCtrl->GetSnapshot();
-			if (!snap.config.gamepadCombo || snap.hiddenByMenu) return;
-			XINPUT_STATE st{};
-			if (XInputGetState(0, &st) == ERROR_SUCCESS)
-			{
-				const bool combo = (st.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) &&
-				                   (st.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_LEFT);
-				if (combo && !gPrevCombo) gCtrl->OnToggleHotkey(GetTickCount64());
-				gPrevCombo = combo;
-			}
 		}
 
 		void DrawCassetteReels(ImDrawList* dl, ImVec2 center, float s, bool spinning, double elapsed)
@@ -626,44 +591,45 @@ namespace cw::hud
 			if (!gCtrl) return;
 			const auto snap = gCtrl->GetSnapshot();
 			ImGuiIO& io = ImGui::GetIO();
-			// In-game only: hide completely on Main Menu, Options, Pause, and Loading screens!
+			// Hide completely on Main Menu, Loading Screen, or outer free-roam (>5m)!
 			if (snap.hiddenByMenu || snap.uiMode == WalkmanUiMode::Off)
 			{
+				gRectValid.store(false, std::memory_order_release);
 				io.MouseDrawCursor = false;
 				return;
 			}
 
-			io.MouseDrawCursor = snap.pointerMode;
+			// Never draw a double cursor (Control's SHUM/Expeditions/Pause menu already shows its own cursor!).
+			io.MouseDrawCursor = false;
 			const float s = std::clamp(snap.config.overlayScale, 0.75f, 1.75f) * std::clamp(io.DisplaySize.y / 1080.0f, 0.72f, 2.0f);
 			const double elapsed = NowSec() - gStartTimeSec;
 			const uint64_t nowMs = GetTickCount64();
 
-			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.045f, 0.052f, 0.070f, 0.88f));
-			ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.36f, 0.44f, 0.55f));
-			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.15f, 0.20f, 0.90f));
-			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.20f, 0.20f, 0.92f));
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.045f, 0.052f, 0.070f, 0.90f));
+			ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.36f, 0.40f, 0.48f, 0.60f));
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.15f, 0.20f, 0.92f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.20f, 0.20f, 0.94f));
 			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.14f, 0.14f, 1.0f));
-			ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.14f, 0.18f, 0.90f));
+			ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.14f, 0.18f, 0.92f));
 			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.95f, 0.98f, 1.0f));
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * s);
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 			ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * s);
 
-			// Top-right corner anchor (in-game only — clear of combat, objectives, and menu banners)
 			ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 18.0f * s, 18.0f * s), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
 			const ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
 				ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
-				(snap.pointerMode ? 0 : ImGuiWindowFlags_NoInputs);
+				(snap.interactiveMenu ? 0 : ImGuiWindowFlags_NoInputs);
 
 			if (snap.uiMode == WalkmanUiMode::PlayingMinimized)
 			{
+				gRectValid.store(false, std::memory_order_release);
 				const float pw = 320.0f * s, ph = 50.0f * s;
 				ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 				if (ImGui::Begin("##cw_pill", nullptr, wf))
 				{
 					ImDrawList* dl = ImGui::GetWindowDrawList();
 					const ImVec2 wp = ImGui::GetWindowPos();
-					// Subtle top hairline + live crimson song progress bar
 					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 2.5f * s), IM_COL32(60, 64, 76, 170), 2.0f * s);
 					const float frac = (snap.hasTrack && snap.playback.durationSec > 0.0)
 						? static_cast<float>(std::clamp(snap.playback.positionSec / snap.playback.durationSec, 0.0, 1.0)) : 0.0f;
@@ -687,7 +653,7 @@ namespace cw::hud
 					if (snap.matchPhase == MatchPhase::BlockedMaze)
 						ImGui::TextUnformatted("YIELDED: MAZE");
 					else
-						ImGui::Text("%s  [H]", YieldLabel(snap));
+						ImGui::Text("%s  (ESC: Songs)", YieldLabel(snap));
 					ImGui::PopStyleColor();
 				}
 				ImGui::End();
@@ -701,14 +667,21 @@ namespace cw::hud
 				{
 					ImDrawList* dl = ImGui::GetWindowDrawList();
 					const ImVec2 wp = ImGui::GetWindowPos();
+					const ImVec2 ws = ImGui::GetWindowSize();
+					gRectL.store(static_cast<LONG>(wp.x), std::memory_order_relaxed);
+					gRectT.store(static_cast<LONG>(wp.y), std::memory_order_relaxed);
+					gRectR.store(static_cast<LONG>(wp.x + ws.x), std::memory_order_relaxed);
+					gRectB.store(static_cast<LONG>(wp.y + ws.y), std::memory_order_relaxed);
+					gRectValid.store(snap.interactiveMenu, std::memory_order_release);
+
 					dl->AddRectFilled(wp, ImVec2(wp.x + pw, wp.y + 3.0f * s), IM_COL32(226, 52, 52, 255), 2.0f * s);
 
 					// Clickable header opens/collapses Playlist drawer
 					ImGui::SetCursorPos(ImVec2(8 * s, 8 * s));
-					if (ImGui::InvisibleButton("##cw_hdr_click", ImVec2(pw - 122 * s, 46 * s)))
+					if (ImGui::InvisibleButton("##cw_hdr_click", ImVec2(pw - 98 * s, 46 * s)))
 						gCtrl->TogglePlaylistExpanded(nowMs);
 					DrawCassetteReels(dl, ImVec2(wp.x + 33 * s, wp.y + 32 * s), s * 0.88f, snap.isPlaying, elapsed);
-					DrawEqBars(dl, ImVec2(wp.x + pw - 152 * s, wp.y + 22 * s), s, snap.playback.eqBars, snap.isPlaying);
+					DrawEqBars(dl, ImVec2(wp.x + pw - 126 * s, wp.y + 22 * s), s, snap.playback.eqBars, snap.isPlaying);
 
 					ImGui::SetCursorPos(ImVec2(64 * s, 10 * s));
 					std::string title;
@@ -727,17 +700,19 @@ namespace cw::hud
 						FormatTime(snap.playback.durationSec, tTot, sizeof(tTot));
 						ImGui::Text("%s  %s / %s", YieldLabel(snap), tCur, tTot);
 					}
+					else if (snap.nearDistMeters >= 0.0f && snap.matchPhase == MatchPhase::SelectTrack)
+					{
+						ImGui::Text("%s  %.1fm  %zu songs", MatchSourceTag(snap.matchSource), snap.nearDistMeters, snap.tracks.size());
+					}
 					else
 					{
 						ImGui::Text("%s  %zu songs", MatchSourceTag(snap.matchSource), snap.tracks.size());
 					}
 					ImGui::PopStyleColor();
 
-					// One-click "Native" skip button + Minimize + Stop/Close
-					ImGui::SetCursorPos(ImVec2(pw - 114 * s, 13 * s));
-					if (ImGui::Button("Native##cw_nat", ImVec2(50 * s, 24 * s))) gCtrl->OnSkipToNative(nowMs);
-					ImGui::SetCursorPos(ImVec2(pw - 60 * s, 13 * s));
-					if (ImGui::Button("-##cw_min", ImVec2(24 * s, 24 * s))) gCtrl->OnToggleMinimize(nowMs);
+					// One-click "Native" skip button + Stop/Close (NO 'H', NO '-' button needed!)
+					ImGui::SetCursorPos(ImVec2(pw - 88 * s, 13 * s));
+					if (ImGui::Button("Native##cw_nat", ImVec2(52 * s, 24 * s))) gCtrl->OnSkipToNative(nowMs);
 					ImGui::SetCursorPos(ImVec2(pw - 32 * s, 13 * s));
 					if (ImGui::Button("X##cw_close", ImVec2(24 * s, 24 * s))) gCtrl->OnStopAndClose();
 
@@ -792,7 +767,10 @@ namespace cw::hud
 
 					ImGui::SetCursorPos(ImVec2(12 * s, 141 * s));
 					ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.72f, 0.78f, 1.0f));
-					ImGui::TextUnformatted("* Recommended for clear SFX  |  Ashtray Maze untouched");
+					if (!snap.interactiveMenu)
+						ImGui::TextUnformatted("Press F or ESC to use mouse  |  Ashtray Maze safe");
+					else
+						ImGui::TextUnformatted("* Recommended for clear SFX  |  Ashtray Maze safe");
 					ImGui::PopStyleColor();
 
 					// Expandable Playlist Drawer
@@ -841,7 +819,7 @@ namespace cw::hud
 						ImGui::EndChild();
 
 						ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.72f, 0.78f, 1.0f));
-						ImGui::TextUnformatted("Native: Vanilla  |  H: Min  |  X: Off  |  WASD: Game");
+						ImGui::TextUnformatted("<5m Auto-Open  |  Pause: Change Song  |  X: Off");
 						ImGui::PopStyleColor();
 					}
 				}
@@ -856,8 +834,8 @@ namespace cw::hud
 		{
 			if (!gCtrl || gTerminating.load(std::memory_order_acquire)) return;
 			const uint64_t now = GetTickCount64();
-			PollGamepadCombo();
 			const bool minimized = (gGameHwnd && IsIconic(gGameHwnd));
+			const auto cfgSnap = gCtrl->GetSnapshot().config;
 			YieldStatus y{};
 			if (gWwise)
 			{
@@ -865,11 +843,11 @@ namespace cw::hud
 				gWwise->DrainMatchEvents(evs);
 				for (const auto& ev : evs)
 					gCtrl->OnMatchEvent(ev, now);
-				y = gWwise->PollYield(minimized);
+				y = gWwise->PollYield(minimized, cfgSnap.proximityOpenMeters, cfgSnap.proximityCloseMeters);
 			}
 			else if (minimized)
 			{
-				y.shouldYieldFull = true; y.hideHud = true; y.reason = YieldReason::PauseMenu;
+				y.shouldYieldFull = true; y.hideHud = true; y.reason = YieldReason::MainMenuOrLoading;
 			}
 
 			bool wantMute = false;

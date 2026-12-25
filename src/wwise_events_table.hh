@@ -1,6 +1,6 @@
 #pragma once
-// Trimmed Control (ep100/ep101) Wwise event names hashed at runtime via snd::getWwiseIDFromString().
-// v0.5.0: strictly Ashtray Maze protection, SHUM arcade lifecycle, Jukebox Expeditions, and Main Menu.
+// Verified Control (ep100/ep101) Wwise event names hashed at runtime via snd::getWwiseIDFromString().
+// v0.6.0: SHUM 1/2 3D emitter, Jukebox emitter, arcade lifecycle, Ashtray Maze double-lock & Main Menu.
 
 namespace cw::wwise_tbl
 {
@@ -35,6 +35,8 @@ namespace cw::wwise_tbl
 	};
 
 	inline constexpr const char* kMatchEvents[] = {
+		"play_env_awe_arcade_machine_loop_001",
+		"stop_env_awe_arcade_machine_loop_001",
 		"play_game_tell_awe_arcade_begin_transition_001",
 		"play_game_tell_awe_arcade_enter_001",
 		"play_game_tell_awe_arcade_death_001",

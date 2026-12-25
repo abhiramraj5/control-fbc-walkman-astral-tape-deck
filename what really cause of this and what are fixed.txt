@@ -125,3 +125,45 @@ CONTROLWALKMAN v0.5.0 - EXCLUSIVE SHUM 1/2 + JUKEBOX PIVOT & SFX ROOT-CAUSE FIX
      SFX fallback when andro_m09_use_walkman_stand.binanimclip is unmounted
      outside M09).
 ================================================================================
+
+
+================================================================================
+FBC WALKMAN: ASTRAL TAPE DECK v0.6.0 - VIDEO AUDIT FIXES & <5M PROXIMITY ENGINE
+================================================================================
+1. Why the Outer Open Area (Central Executive) Falsely Triggered the Picker:
+   - Live ControlWalkman.log proved play_mus_expeditions_01 fires 3 seconds
+     after loading Central Executive (NOT when entering an Expedition!).
+   - Fix: Removed ExpeditionStart as a picker trigger. Picker opens strictly
+     via real-time 3D Wwise <= 5.0m distance (auto-closes >= 5.8m hysteresis)
+     to SHUM 1, SHUM 2, and Jukebox emitters — outer free-roam stays 100%
+     silent and invisible.
+
+2. Why Hovering Inside the SHUM Menu Hid the Music Player:
+   - Live 1080p60 capture showed opening Crowd Control / Deadline / Challenge
+     sets InputManager::isMenuOn() = true, which v0.5.0 treated identically
+     to Main Menu and hid the card (while also collapsing playlistExpanded).
+   - Fix: Split Main Menu (!isGameOn || play_mus_menu) and Loading screens
+     from in-game menus (SHUM popup, Expeditions popup, and ESC Pause menu!).
+     The picker now stays visible & interactive inside SHUM/Jukebox popups
+     AND inside the Pause menu during active SHUM/Jukebox matches.
+
+3. Why Clicking Could Block Game Menus (RECT-Scoped Mouse Isolation):
+   - Replaced full-screen mouse swallowing with exact gOverlayRect bounds:
+     clicks/scrolls are swallowed ONLY when the cursor is physically inside
+     the top-right card, so Crowd Control, Deadline, Resume Game, Options, and
+     Quit to Menu work 100% natively (zero double cursor!).
+
+4. Removed On-Foot 'H' Key & All Keyboard Hooks:
+   - Removed 'H', gamepad combo, and all key hooks (100% of keyboard input
+     passes untouched to Control). Walk within 5m to auto-open; press F or
+     ESC to click songs, presets (Quiet/Balanced*/Loud), Native, or X.
+
+5. Also Fixed & Verified:
+   - Fixed stale log.cc banner (v0.4.3 -> v0.6.0).
+   - Jukebox Expedition starts ONLY after armed + loading screen completes
+     (isLoadingOn true -> false + 0.6s settle + 1.5s fade-in).
+   - Live log proved andro_m09_use/take_off_walkman_stand.binanimclip ARE
+     mounted automatically in Central Executive (ready for future clip hook).
+   - If saved LastPlaylist=Liked is empty, defaults cleanly to All so songs
+     always display right away.
+================================================================================

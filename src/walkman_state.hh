@@ -24,10 +24,10 @@ namespace cw
 
 	enum class MatchPhase : int
 	{
-		Idle = 0,               // Free-roam — hidden & silent!
-		SelectTrack = 1,        // Holding F on SHUM 1/2 or Jukebox -> "Select your own song"
-		ArmedWaitingIntro = 2,  // Song chosen; waiting for SHUM intro stinger / Jukebox load to finish
-		PlayingInMatch = 3,     // Active match music playing with crisp SFX headroom
+		Idle = 0,               // Outer open area / free-roam — 100% hidden & silent!
+		SelectTrack = 1,        // <= 5.0m from SHUM 1/2 or Jukebox -> auto-open "Select your own song"
+		ArmedWaitingIntro = 2,  // Song chosen; waiting for SHUM intro stinger / Jukebox Expedition load
+		PlayingInMatch = 3,     // Active match music playing (Pause menu opens song selector!)
 		BlockedMaze = 4         // Ashtray Maze / Take Control detected — native audio 100% untouched!
 	};
 
@@ -36,7 +36,7 @@ namespace cw
 		WalkmanUiMode uiMode = WalkmanUiMode::Off;
 		MatchPhase matchPhase = MatchPhase::Idle;
 		MatchSource matchSource = MatchSource::None;
-		bool pointerMode = false;
+		bool interactiveMenu = false;  // true ONLY when SHUM popup / Expeditions popup / Pause menu cursor is active!
 		bool playlistExpanded = false;
 		bool hasTrack = false;
 		bool hasArmedTrack = false;
@@ -44,6 +44,7 @@ namespace cw
 		bool pausedByUser = false;
 		bool yieldedFull = false;
 		bool hiddenByMenu = false;
+		float nearDistMeters = -1.0f;
 		YieldReason yieldReason = YieldReason::None;
 		std::string armedTrackTitle;
 		WalkmanConfig config;
@@ -67,32 +68,22 @@ namespace cw
 		void OnMatchEvent(const MatchEvent& ev, uint64_t nowMs);
 		void Tick(uint64_t nowMs, YieldStatus yield, bool& outShouldMuteAmbientMusic);
 
-		// User controls
-		void OnToggleHotkey(uint64_t nowMs);      // Match-only 'H' (ignored in free-roam when MatchOnlyMode=1)
+		// Pure click-driven controls (NO 'H' hotkey on foot, NO movement-key conflicts!)
 		void OnSkipToNative(uint64_t nowMs);      // "Native" button inside picker — keeps vanilla music for this round
-		void OnStopAndClose();                    // '[X]' / Shift+H — smooth fade-out & close
-		void OnToggleMinimize(uint64_t nowMs);
-		void MoveSelection(int delta);
-		void CyclePlaylist(int delta);
-		void PlaySelected(uint64_t nowMs);
+		void OnStopAndClose();                    // '[X]' button — smooth fade-out & close
 		void PlayGlobalTrack(size_t idx, uint64_t nowMs);
 		void TogglePlayPause(uint64_t nowMs);
 		void NextTrack(bool autoAdvance, uint64_t nowMs);
 		void PrevTrack(uint64_t nowMs);
-		void SeekDelta(double deltaSec, uint64_t nowMs);
 		void SetVolumePreset(int presetPct, uint64_t nowMs);
 		void ToggleShuffle(uint64_t nowMs);
 		void CycleRepeat(uint64_t nowMs);
-		void ToggleLikeSelected(uint64_t nowMs);
 		void ToggleLikeGlobal(size_t idx, uint64_t nowMs);
-		void SetPlaylistExpanded(bool expanded, uint64_t nowMs);
 		void TogglePlaylistExpanded(uint64_t nowMs);
 		void SetPlaylistByName(const std::string& name, uint64_t nowMs);
 		void SeekFraction(float frac01, uint64_t nowMs);
-		void SetPointerMode(bool on);
 
-		bool IsPointerMode() const { return mPointerMode.load(std::memory_order_acquire); }
-		bool IsPlaylistExpanded() const { return mPlaylistExpanded.load(std::memory_order_acquire); }
+		bool IsInteractiveMenu() const { return mInteractiveMenu.load(std::memory_order_acquire); }
 		WalkmanUiMode GetUiMode() const { return static_cast<WalkmanUiMode>(mUiMode.load(std::memory_order_acquire)); }
 		MatchPhase GetMatchPhase() const { return static_cast<MatchPhase>(mMatchPhase.load(std::memory_order_acquire)); }
 
@@ -106,7 +97,6 @@ namespace cw
 		void PlayQueuePosLocked(size_t pos, float fadeInSec, uint64_t nowMs);
 		void OpenMatchPickerLocked(MatchSource src, uint64_t nowMs);
 		void BeginMatchFadeOutLocked(const char* reason);
-		void MarkInteractionLocked(uint64_t nowMs);
 		void SaveConfigIfDirtyLocked(uint64_t nowMs);
 
 		std::wstring mDataDir;
@@ -126,17 +116,18 @@ namespace cw
 		size_t mSelectedRow = 0;
 		size_t mCurrentGlobalIdx = static_cast<size_t>(-1);
 
-		// Match-exclusive lifecycle state
+		// Strict proximity & match lifecycle state
 		MatchSource mMatchSource = MatchSource::None;
 		size_t mArmedGlobalIdx = static_cast<size_t>(-1);
 		bool mIntroTriggered = false;
 		bool mSawLoadingAfterArm = false;
-		bool mSkippedNativeThisRound = false;
+		bool mSkippedNativeWhileNear = false;
 		bool mMatchActiveAudio = false;
+		bool mInsideMatchMode = false;
 		uint64_t mIntroTriggerMs = 0;
 		uint64_t mMazeBlockedUntilMs = 0;
+		float mNearDistMeters = -1.0f;
 
-		uint64_t mLastInteractMs = 0;
 		uint64_t mLastSaveMs = 0;
 		bool mConfigDirty = false;
 		bool mYieldedFull = false;
@@ -144,7 +135,7 @@ namespace cw
 		YieldReason mYieldReason = YieldReason::None;
 		std::atomic<int> mUiMode{ 0 };
 		std::atomic<int> mMatchPhase{ 0 };
-		std::atomic<bool> mPointerMode{ false };
+		std::atomic<bool> mInteractiveMenu{ false };
 		std::atomic<bool> mPlaylistExpanded{ false };
 	};
 }

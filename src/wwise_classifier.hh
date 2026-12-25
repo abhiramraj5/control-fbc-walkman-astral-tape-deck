@@ -35,13 +35,15 @@ namespace cw
 	enum class WwiseEventClass : int
 	{
 		OtherSfx = 0,
-		ProtectedStart,   // Ashtray Maze (Take Control) & protected musical sequences -> ALWAYS untouched!
+		ProtectedStart,     // Ashtray Maze (Take Control) & protected musical sequences -> ALWAYS untouched!
 		ProtectedStop,
 		MenuStart,
 		MenuStop,
-		ArcadeStart,      // SHUM 1 / SHUM 2 transition & entry
-		ArcadeEnd,        // SHUM death / exit
-		ExpeditionStart   // Jukebox expedition music start
+		ArcadeLoopStart,    // 3D emitter for SHUM 1 & SHUM 2 (<5m proximity auto-open!)
+		ArcadeLoopStop,
+		ArcadeStart,        // SHUM 1 / SHUM 2 transition & entry
+		ArcadeEnd,          // SHUM death / exit
+		ExpeditionStart     // Jukebox 3D emitter / music start (NEVER auto-opens popup alone!)
 	};
 
 	WwiseEventClass ClassifyWwiseEvent(const char* eventName);
@@ -54,14 +56,17 @@ namespace cw
 		None = 0,
 		AshtrayMazeOrProtected,
 		MainMenuOrLoading,
-		PauseMenu
+		InGameMenuOrPause     // SHUM / Expeditions mode popup OR ESC Pause menu (isGameOn=1 && isMenuOn=1)
 	};
 
 	struct YieldStatus
 	{
-		bool shouldYieldFull = false; // true = stay silent & keep native audio unmuted (Maze / Menu / Loading)
-		bool hideHud = false;         // true = hide overlay on Main Menu, Pause, Options, and Loading screens
-		bool inLoading = false;       // true = actively on a loading screen (used to launch Jukebox right after load!)
+		bool shouldYieldFull = false;    // true = stay silent & keep native audio unmuted (Maze / Main Menu / Loading)
+		bool hideHud = false;            // true = ALWAYS hide (Main Menu, Loading Screen, !isGameOn)
+		bool inGameMenuOrPause = false;  // true = SHUM popup, Expeditions popup, or ESC Pause menu (cursor already unlocked!)
+		bool inLoading = false;          // true = actively on a loading screen
+		MatchSource nearSource = MatchSource::None; // Non-None ONLY when <= 5.0m (hysteresis 5.8m) from SHUM 1/2 or Jukebox!
+		float nearDistMeters = -1.0f;
 		YieldReason reason = YieldReason::None;
 	};
 
@@ -70,7 +75,7 @@ namespace cw
 	public:
 		void OnEvent(const char* eventName, uint64_t nowMs);
 		void ResetAll();
-		YieldStatus Evaluate(uint64_t nowMs, bool gamePaused, bool inMenu = false, bool inLoading = false) const;
+		YieldStatus Evaluate(uint64_t nowMs, bool windowMinimized, bool isGameOn, bool isMenuOn, bool isLoadingOn) const;
 
 	private:
 		int mProtectedActive = 0;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -19,6 +20,11 @@ namespace cw
 {
 	namespace
 	{
+		// Exact Wwise SDK AkTypes.h layout (36 bytes): orientationFront (0x00), orientationTop (0x0C), position (0x18)
+		struct AkVec3 { float x, y, z; };
+		struct AkTransform { AkVec3 orientationFront; AkVec3 orientationTop; AkVec3 position; };
+		constexpr int kAkSuccess = 1;
+
 		using MuteBgMusicFn = void(*)(bool);
 		using GetWwiseIdFn = uint32_t(*)(const char*);
 		using PostEventIdFn = uint32_t(*)(uint32_t, uint64_t, uint32_t, void*, void*, uint32_t, void*, uint32_t);
@@ -26,11 +32,18 @@ namespace cw
 		using PostEventWideFn = uint32_t(*)(const wchar_t*, uint64_t, uint32_t, void*, void*, uint32_t, void*, uint32_t);
 		using UpdateMusicTrackFn = void(*)(void*, const char*, uint64_t);
 
+		// Wwise 3D spatial queries (STRICTLY for <5m SHUM 1/2 & Jukebox proximity only!)
+		using QueryGetPosFn = int(*)(uint64_t, AkTransform*);
+		using QueryGetListenersFn = int(*)(uint64_t, uint64_t*, uint32_t*);
+		using QueryGetListenerPosFn = int(*)(uint64_t, AkTransform*);
+		using SndGetActiveListenerFn = void*(*)();
+		using SndListenerPlayerPosFn = const AkVec3*(*)(void*);
+
 		// input_rmdwin10_f.dll / input_rmdwin7_f.dll in-game state queries
 		using InputGetInstFn = void*(*)();
 		using InputBoolFn = bool(*)(void*);
 
-		// coregame::InteractionComponentState hooks (verified exports in coregame_rmdwin10_f.dll)
+		// coregame::InteractionComponentState hooks (backup telemetry + localized key probe)
 		using InteractionFn = void(*)(void*);
 		using GetDisplayTextFn = const void*(*)(const void*);
 
@@ -41,6 +54,12 @@ namespace cw
 		PostEventWideFn gOrigPostEventW = nullptr;
 		UpdateMusicTrackFn gOrigUpdateMusicTrack = nullptr;
 
+		QueryGetPosFn gQGetPos = nullptr;
+		QueryGetListenersFn gQGetListeners = nullptr;
+		QueryGetListenerPosFn gQGetListenerPos = nullptr;
+		SndGetActiveListenerFn gGetActiveListener = nullptr;
+		SndListenerPlayerPosFn gGetListenerPlayerPos = nullptr;
+
 		InputGetInstFn gInputGetInst = nullptr;
 		InputBoolFn gInputIsMenuOn = nullptr;
 		InputBoolFn gInputIsLoadingOn = nullptr;
@@ -50,12 +69,25 @@ namespace cw
 		InteractionFn gOrigInteractComplete = nullptr;
 		GetDisplayTextFn gGetDisplayText = nullptr;
 
+		struct EmitterAnchor
+		{
+			uint64_t goId = 0;
+			MatchSource source = MatchSource::None;
+			uint64_t lastSeenMs = 0;
+			uint64_t lastLogMs = 0;
+			bool loggedKind = false;
+			std::string name;
+		};
+
 		std::mutex gTrackMutex;
 		WwiseYieldTracker gTracker;
 		std::unordered_map<uint32_t, const char*> gIdToName;
 		std::vector<MatchEvent> gPendingEvents;
 		std::set<std::string> gLoggedUniqueEvents;
 		std::set<std::string> gLoggedInteractTargets;
+		EmitterAnchor gAnchors[16]{};
+		size_t gAnchorCount = 0;
+		MatchSource gLatchedNear = MatchSource::None;
 		std::atomic<bool> gLoggedFirstEventId{ false };
 
 		uint64_t NowMs() { return GetTickCount64(); }
@@ -74,9 +106,6 @@ namespace cw
 			return addr + len <= end;
 		}
 
-		// Verified Northlight r::String layout (from rl_rmdwin10_f.dll compare/hash):
-		//   offset +0x08 -> const char* data
-		//   offset +0x18 -> uint32_t length
 		std::string ReadRemedyStringSafe(const void* rStr)
 		{
 			if (!IsReadableRange(rStr, 0x20)) return {};
@@ -106,7 +135,124 @@ namespace cw
 				gPendingEvents.push_back({ kind, nowMs });
 		}
 
-		void ProcessEvent(const char* src, const char* name)
+		void RegisterAnchorLocked(uint64_t goId, MatchSource src, const char* name, uint64_t nowMs)
+		{
+			if (src == MatchSource::None) return;
+			if (goId == 0 || goId == ~0ULL)
+			{
+				log::Info("ProxAnchor '%s' is global 2D (goId=0x%llX); cannot compute 3D distance directly.", name, static_cast<unsigned long long>(goId));
+				return;
+			}
+			for (size_t i = 0; i < gAnchorCount; ++i)
+			{
+				if (gAnchors[i].goId == goId && gAnchors[i].source == src)
+				{
+					gAnchors[i].lastSeenMs = nowMs;
+					return;
+				}
+			}
+			EmitterAnchor a{};
+			a.goId = goId;
+			a.source = src;
+			a.lastSeenMs = nowMs;
+			a.name = name ? name : "";
+			if (gAnchorCount < 16) gAnchors[gAnchorCount++] = std::move(a);
+			else gAnchors[nowMs & 15u] = std::move(a);
+			log::Info("ProxAnchor registered: '%s' src=%d goId=0x%llX", name ? name : "", static_cast<int>(src), static_cast<unsigned long long>(goId));
+		}
+
+		void RemoveAnchorLocked(uint64_t goId, MatchSource src)
+		{
+			for (size_t i = 0; i < gAnchorCount; )
+			{
+				if (gAnchors[i].goId == goId && gAnchors[i].source == src)
+					gAnchors[i] = gAnchors[--gAnchorCount];
+				else ++i;
+			}
+		}
+
+		// Returns exact closest distance in meters to SHUM 1, SHUM 2, or Jukebox emitters (hysteresis open/close).
+		MatchSource EvaluateProximityLocked(uint64_t nowMs, float openMeters, float closeMeters, float& outMinDist)
+		{
+			outMinDist = -1.0f;
+			if (!gQGetPos || gAnchorCount == 0) { gLatchedNear = MatchSource::None; return MatchSource::None; }
+
+			float bestDist = 999999.0f;
+			MatchSource bestSrc = MatchSource::None;
+
+			for (size_t i = 0; i < gAnchorCount; ++i)
+			{
+				auto& a = gAnchors[i];
+				AkTransform emTx{};
+				if (gQGetPos(a.goId, &emTx) != kAkSuccess)
+				{
+					if (!a.loggedKind)
+					{
+						a.loggedKind = true;
+						log::Info("ProxAnchor '%s' GetPosition failed (non-spatial or unloaded)", a.name.c_str());
+					}
+					continue;
+				}
+				AkVec3 lPos{};
+				bool gotListener = false;
+				if (gQGetListeners && gQGetListenerPos)
+				{
+					uint64_t lid = 0;
+					uint32_t lcnt = 1;
+					if (gQGetListeners(a.goId, &lid, &lcnt) == kAkSuccess && lcnt >= 1)
+					{
+						AkTransform lTx{};
+						if (gQGetListenerPos(lid, &lTx) == kAkSuccess) { lPos = lTx.position; gotListener = true; }
+					}
+				}
+				if (!gotListener && gGetActiveListener && gGetListenerPlayerPos)
+				{
+					void* al = gGetActiveListener();
+					if (al)
+					{
+						const AkVec3* pp = gGetListenerPlayerPos(al);
+						if (pp) { lPos = *pp; gotListener = true; }
+					}
+				}
+				if (!gotListener) continue;
+
+				const float dx = emTx.position.x - lPos.x;
+				const float dy = emTx.position.y - lPos.y;
+				const float dz = emTx.position.z - lPos.z;
+				const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+				if (!a.loggedKind)
+				{
+					a.loggedKind = true;
+					log::Info("ProxAnchor 3D READY '%s': dist=%.1fm em=(%.1f,%.1f,%.1f) player=(%.1f,%.1f,%.1f)",
+						a.name.c_str(), dist,
+						emTx.position.x, emTx.position.y, emTx.position.z,
+						lPos.x, lPos.y, lPos.z);
+				}
+				else if (dist <= 12.0f && (a.lastLogMs == 0 || (nowMs - a.lastLogMs >= 3500ull)))
+				{
+					a.lastLogMs = nowMs;
+					log::Info("Prox5m '%s': dist=%.2fm (open<=%.1fm close>=%.1fm)", a.name.c_str(), dist, openMeters, closeMeters);
+				}
+
+				if (dist < bestDist) { bestDist = dist; bestSrc = a.source; }
+			}
+
+			if (bestSrc == MatchSource::None) { gLatchedNear = MatchSource::None; return MatchSource::None; }
+			outMinDist = bestDist;
+			if (gLatchedNear == MatchSource::None)
+			{
+				if (bestDist <= openMeters) gLatchedNear = bestSrc;
+			}
+			else
+			{
+				if (bestDist >= closeMeters) gLatchedNear = MatchSource::None;
+				else gLatchedNear = bestSrc;
+			}
+			return gLatchedNear;
+		}
+
+		void ProcessEvent(const char* src, const char* name, uint64_t goId)
 		{
 			if (!name || !*name) return;
 			const WwiseEventClass cls = ClassifyWwiseEvent(name);
@@ -118,8 +264,15 @@ namespace cw
 			{
 				std::string key = std::string(src) + ":" + name;
 				if (gLoggedUniqueEvents.insert(key).second)
-					log::Info("MatchEvent [%s] '%s' (cls=%d mk=%d)", src, name, static_cast<int>(cls), static_cast<int>(mk));
+					log::Info("MatchEvent [%s] '%s' goId=0x%llX (cls=%d mk=%d)", src, name, static_cast<unsigned long long>(goId), static_cast<int>(cls), static_cast<int>(mk));
 			}
+			if (cls == WwiseEventClass::ArcadeLoopStart)
+				RegisterAnchorLocked(goId, MatchSource::Shum, name, now);
+			else if (cls == WwiseEventClass::ArcadeLoopStop)
+				RemoveAnchorLocked(goId, MatchSource::Shum);
+			else if (cls == WwiseEventClass::ExpeditionStart)
+				RegisterAnchorLocked(goId, MatchSource::Jukebox, name, now);
+
 			gTracker.OnEvent(name, now);
 			QueueMatchEventLocked(mk, now);
 		}
@@ -162,17 +315,17 @@ namespace cw
 		{
 			const uint32_t ret = gOrigPostEventId(eventId, goId, flags, cb, cookie, cExt, ext, playingId);
 			if (!gLoggedFirstEventId.exchange(true, std::memory_order_relaxed))
-				log::Info("WwiseBridge v0.5.0 live proof: first PostEventID=0x%08X", eventId);
+				log::Info("WwiseBridge v0.6.0 live proof: first PostEventID=0x%08X", eventId);
 			auto it = gIdToName.find(eventId);
 			if (it != gIdToName.end())
-				ProcessEvent("PostID", it->second);
+				ProcessEvent("PostID", it->second, goId);
 			return ret;
 		}
 
 		uint32_t HookPostEventA(const char* name, uint64_t goId, uint32_t flags, void* cb, void* cookie, uint32_t cExt, void* ext, uint32_t playingId)
 		{
 			const uint32_t ret = gOrigPostEventA(name, goId, flags, cb, cookie, cExt, ext, playingId);
-			if (name && *name) ProcessEvent("PostA", name);
+			if (name && *name) ProcessEvent("PostA", name, goId);
 			return ret;
 		}
 
@@ -185,14 +338,14 @@ namespace cw
 				size_t i = 0;
 				for (; name[i] && i + 1 < sizeof(ascii); ++i)
 					ascii[i] = (name[i] < 128) ? static_cast<char>(name[i]) : '_';
-				ProcessEvent("PostW", ascii);
+				ProcessEvent("PostW", ascii, goId);
 			}
 			return ret;
 		}
 
 		void HookUpdateMusicTracking(void* self, const char* name, uint64_t objId)
 		{
-			if (name && *name) ProcessEvent("MusTrk", name);
+			if (name && *name) ProcessEvent("MusTrk", name, objId);
 			gOrigUpdateMusicTrack(self, name, objId);
 		}
 	}
@@ -236,6 +389,12 @@ namespace cw
 
 		gMuteBgMusic = reinterpret_cast<MuteBgMusicFn>(GetProcAddress(hSnd, "?MuteBackgroundMusic@SoundEngine@AK@@YAX_N@Z"));
 		gGetWwiseId = reinterpret_cast<GetWwiseIdFn>(GetProcAddress(hSnd, "?getWwiseIDFromString@snd@@YAIPEBD@Z"));
+		gQGetPos = reinterpret_cast<QueryGetPosFn>(GetProcAddress(hSnd, "?GetPosition@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEAVAkTransform@@@Z"));
+		gQGetListeners = reinterpret_cast<QueryGetListenersFn>(GetProcAddress(hSnd, "?GetListeners@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEA_KAEAK@Z"));
+		gQGetListenerPos = reinterpret_cast<QueryGetListenerPosFn>(GetProcAddress(hSnd, "?GetListenerPosition@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEAVAkTransform@@@Z"));
+		gGetActiveListener = reinterpret_cast<SndGetActiveListenerFn>(GetProcAddress(hSnd, "?getActiveListener@Listener@snd@@SAPEAV12@XZ"));
+		gGetListenerPlayerPos = reinterpret_cast<SndListenerPlayerPosFn>(GetProcAddress(hSnd, "?getPlayerPosition@Listener@snd@@QEBAAEBV?$Vector3Template@M@m@@XZ"));
+
 		void* postId = reinterpret_cast<void*>(GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKK_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
 		void* postA = reinterpret_cast<void*>(GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEBD_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
 		void* postW = reinterpret_cast<void*>(GetProcAddress(hSnd, "?PostEvent@SoundEngine@AK@@YAKPEB_W_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z"));
@@ -273,8 +432,8 @@ namespace cw
 		{ MH_EnableHook(fnInteractComplete); interactHooked = true; }
 
 		mReady = (gMuteBgMusic != nullptr || anyHook);
-		log::Info("WwiseBridge v0.5.0 attached (PostID[%zu]=%d InteractF=%d InputState=%d MazeDoubleLock=1 EeriePause=REMOVED Spatial3D=REMOVED)",
-			gIdToName.size(), gOrigPostEventId ? 1 : 0, interactHooked ? 1 : 0,
+		log::Info("WwiseBridge v0.6.0 attached (PostID[%zu]=%d Prox5m=%d InteractF=%d InputState=%d MazeDoubleLock=1)",
+			gIdToName.size(), gOrigPostEventId ? 1 : 0, (gQGetPos != nullptr) ? 1 : 0, interactHooked ? 1 : 0,
 			(gInputGetInst && gInputIsMenuOn && gInputIsLoadingOn && gInputIsGameOn) ? 1 : 0);
 		return mReady;
 	}
@@ -299,30 +458,33 @@ namespace cw
 	{
 		out.clear();
 		std::lock_guard<std::mutex> lk(gTrackMutex);
-		if (!gPendingEvents.empty())
-		{
-			out.swap(gPendingEvents);
-		}
+		if (!gPendingEvents.empty()) out.swap(gPendingEvents);
 	}
 
-	YieldStatus WwiseBridge::PollYield(bool windowMinimized)
+	YieldStatus WwiseBridge::PollYield(bool windowMinimized, float openMeters, float closeMeters)
 	{
 		const uint64_t now = NowMs();
-		bool inMenu = false;
-		bool inLoading = false;
+		bool isGameOn = true;
+		bool isMenuOn = false;
+		bool isLoadingOn = false;
 		if (gInputGetInst)
 		{
 			void* inst = gInputGetInst();
 			if (inst)
 			{
-				const bool menuOn = gInputIsMenuOn && gInputIsMenuOn(inst);
-				const bool loadOn = gInputIsLoadingOn && gInputIsLoadingOn(inst);
-				const bool gameOn = gInputIsGameOn ? gInputIsGameOn(inst) : true;
-				inLoading = loadOn;
-				inMenu = (menuOn || !gameOn);
+				isGameOn = gInputIsGameOn ? gInputIsGameOn(inst) : true;
+				isMenuOn = gInputIsMenuOn && gInputIsMenuOn(inst);
+				isLoadingOn = gInputIsLoadingOn && gInputIsLoadingOn(inst);
 			}
 		}
 		std::lock_guard<std::mutex> lk(gTrackMutex);
-		return gTracker.Evaluate(now, windowMinimized, inMenu, inLoading);
+		YieldStatus st = gTracker.Evaluate(now, windowMinimized, isGameOn, isMenuOn, isLoadingOn);
+		if (!st.hideHud && st.reason != YieldReason::AshtrayMazeOrProtected)
+		{
+			float minDist = -1.0f;
+			st.nearSource = EvaluateProximityLocked(now, openMeters, closeMeters, minDist);
+			st.nearDistMeters = minDist;
+		}
+		return st;
 	}
 }

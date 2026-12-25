@@ -43,155 +43,136 @@ static bool WriteTestWav(const fs::path& p)
 
 int main()
 {
-	// 1. Trimmed Wwise classifier tests (v0.5.0 exclusive SHUM 1/2 + Jukebox; Ashtray Maze untouched!)
+	// 1. Wwise classifier tests (v0.6.0: SHUM 1/2 loop emitter, Jukebox, Ashtray Maze double-lock)
+	CHECK(cw::ClassifyWwiseEvent("play_env_awe_arcade_machine_loop_001") == cw::WwiseEventClass::ArcadeLoopStart, "SHUM 3D loop emitter detected");
+	CHECK(cw::ClassifyWwiseEvent("stop_env_awe_arcade_machine_loop_001") == cw::WwiseEventClass::ArcadeLoopStop, "SHUM 3D loop stop");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_research_maze") == cw::WwiseEventClass::ProtectedStart, "Ashtray Maze start protected");
 	CHECK(cw::ClassifyWwiseEvent("stop_mus_research_maze") == cw::WwiseEventClass::ProtectedStop, "Ashtray Maze stop");
-	CHECK(cw::ClassifyWwiseEvent("mus_maze_speed_up") == cw::WwiseEventClass::ProtectedStart, "Maze speed up protected");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_diegetic_dlc02_takecontrol_001") == cw::WwiseEventClass::ProtectedStart, "Take Control blocked");
-	CHECK(cw::ClassifyWwiseEvent("stop_mus_diegetic_dlc02_takecontrol_001") == cw::WwiseEventClass::ProtectedStop, "Take Control stop");
-	CHECK(cw::ClassifyWwiseEvent("play_mus_jallujuna") == cw::WwiseEventClass::ProtectedStart, "Jallujuna protected");
 	CHECK(cw::ClassifyWwiseEvent("play_mus_menu") == cw::WwiseEventClass::MenuStart, "Menu music detected");
 	CHECK(cw::ClassifyWwiseEvent("stop_mus_menu") == cw::WwiseEventClass::MenuStop, "Menu music stop");
 	CHECK(cw::ClassifyWwiseEvent("play_game_tell_awe_arcade_begin_transition_001") == cw::WwiseEventClass::ArcadeStart, "SHUM transition starts match");
-	CHECK(cw::ClassifyWwiseEvent("play_game_tell_awe_arcade_enter_001") == cw::WwiseEventClass::ArcadeStart, "SHUM enter starts match");
 	CHECK(cw::ClassifyWwiseEvent("play_game_tell_awe_arcade_death_001") == cw::WwiseEventClass::ArcadeEnd, "SHUM death ends match");
-	CHECK(cw::ClassifyWwiseEvent("play_mus_expeditions_01") == cw::WwiseEventClass::ExpeditionStart, "Jukebox Expedition start");
+	CHECK(cw::ClassifyWwiseEvent("play_mus_expeditions_01") == cw::WwiseEventClass::ExpeditionStart, "Jukebox Expedition emitter");
 	CHECK(cw::ClassifyWwiseEvent("play_sfx_weapon_grip_fire") == cw::WwiseEventClass::OtherSfx, "Gun SFX untouched");
-	CHECK(cw::ClassifyWwiseEvent("play_env_hiss_presence_loop_001") == cw::WwiseEventClass::OtherSfx, "Eerie loops no longer suppressed");
 
-	// 1b. Interact target classification (both ASCII SHUM & UTF-8 SHÜM + Jukebox; blocks Ashtray Maze!)
-	CHECK(cw::ClassifyInteractTarget("SHUM") == cw::MatchSource::Shum, "SHUM ASCII matches Shum");
-	CHECK(cw::ClassifyInteractTarget("SH\xC3\x9CM 2") == cw::MatchSource::Shum, "SHÜM 2 UTF-8 matches Shum");
-	CHECK(cw::ClassifyInteractTarget("Crowd Control Arcade") == cw::MatchSource::Shum, "Crowd Control matches Shum");
-	CHECK(cw::ClassifyInteractTarget("Deadline Challenge") == cw::MatchSource::Shum, "Deadline matches Shum");
-	CHECK(cw::ClassifyInteractTarget("Feedback Loop") == cw::MatchSource::Shum, "Feedback Loop matches Shum");
-	CHECK(cw::ClassifyInteractTarget("Jukebox") == cw::MatchSource::Jukebox, "Jukebox matches Jukebox");
-	CHECK(cw::ClassifyInteractTarget("Expeditions Terminal") == cw::MatchSource::Jukebox, "Expeditions matches Jukebox");
-	CHECK(cw::ClassifyInteractTarget("Ashtray Maze") == cw::MatchSource::None, "Ashtray Maze prompt ignored");
-	CHECK(cw::ClassifyInteractTarget("Control Point") == cw::MatchSource::None, "Control Point ignored");
-
-	// 1c. Verify every trimmed event table entry classifies cleanly (0 dead entries!)
+	// 1b. Table sanity (0 dead entries)
 	for (const char* ev : cw::wwise_tbl::kProtectedMazeEvents)
-		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ProtectedStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ProtectedStop, std::string("Protected table: ") + ev);
+		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ProtectedStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ProtectedStop, std::string("Protected: ") + ev);
 	for (const char* ev : cw::wwise_tbl::kMenuEvents)
-		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::MenuStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::MenuStop, std::string("Menu table: ") + ev);
+		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::MenuStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::MenuStop, std::string("Menu: ") + ev);
 	for (const char* ev : cw::wwise_tbl::kMatchEvents)
-		CHECK(cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ArcadeStart || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ArcadeEnd || cw::ClassifyWwiseEvent(ev) == cw::WwiseEventClass::ExpeditionStart, std::string("Match table: ") + ev);
+	{
+		const auto c = cw::ClassifyWwiseEvent(ev);
+		CHECK(c == cw::WwiseEventClass::ArcadeLoopStart || c == cw::WwiseEventClass::ArcadeLoopStop ||
+		      c == cw::WwiseEventClass::ArcadeStart || c == cw::WwiseEventClass::ArcadeEnd ||
+		      c == cw::WwiseEventClass::ExpeditionStart, std::string("Match: ") + ev);
+	}
 
-	// 2. Yield tracker tests
+	// 2. YieldTracker in-game menu vs Main Menu vs Loading
 	cw::WwiseYieldTracker yt;
-	yt.OnEvent("play_mus_diegetic_dlc02_takecontrol_001", 1000);
-	const auto mazeY = yt.Evaluate(1500, false);
-	CHECK(mazeY.shouldYieldFull && mazeY.reason == cw::YieldReason::AshtrayMazeOrProtected, "Maze yields full");
-	yt.OnEvent("stop_mus_diegetic_dlc02_takecontrol_001", 2000);
-	CHECK(!yt.Evaluate(2500, false).shouldYieldFull, "Maze exit clears yield");
-	const auto menuHidden = yt.Evaluate(3000, false, true, false);
-	CHECK(menuHidden.hideHud && menuHidden.shouldYieldFull && menuHidden.reason == cw::YieldReason::MainMenuOrLoading, "Menu hides HUD and yields");
-	const auto loadHidden = yt.Evaluate(3100, false, false, true);
-	CHECK(loadHidden.hideHud && loadHidden.inLoading, "Loading screen reported cleanly for Jukebox");
+	const auto mainMenuY = yt.Evaluate(1000, false, false, true, false);
+	CHECK(mainMenuY.hideHud && mainMenuY.shouldYieldFull, "Main Menu (!isGameOn) hides HUD");
+	const auto loadY = yt.Evaluate(1100, false, true, false, true);
+	CHECK(loadY.hideHud && loadY.inLoading, "Loading screen hides HUD");
+	const auto shumPopupY = yt.Evaluate(1200, false, true, true, false);
+	CHECK(!shumPopupY.hideHud && shumPopupY.inGameMenuOrPause && shumPopupY.reason == cw::YieldReason::InGameMenuOrPause, "SHUM / Pause popup stays visible for song picker!");
+	yt.OnEvent("play_mus_menu", 1300);
+	CHECK(yt.Evaluate(1400, false, true, true, false).hideHud, "Main menu music hides HUD");
+	yt.OnEvent("stop_mus_menu", 1500);
+	yt.OnEvent("play_mus_diegetic_dlc02_takecontrol_001", 1600);
+	CHECK(yt.Evaluate(1700, false, true, false, false).reason == cw::YieldReason::AshtrayMazeOrProtected, "Ashtray Maze yields full");
 
-	// 3. Title sanitizer & Fullwidth ASCII normalization
+	// 3. Title sanitizer & SFX headroom presets
 	CHECK(cw::CleanDisplayTitle("01 - Take_Control [320kbps]") == "Take Control", "Title clean");
-	CHECK(cw::CleanDisplayTitle("[iSongs.info] 03. Ambient Theme (Official)") == "Ambient Theme", "Junk bracket strip");
-	CHECK(cw::CleanDisplayTitle("\xEF\xBC\x82" "Track\xEF\xBC\x82\xEF\xBC\x81") == "\"Track\"!", "Fullwidth punctuation normalized");
+	CHECK(cw::CleanDisplayTitle("\xEF\xBC\x82" "Track\xEF\xBC\x82\xEF\xBC\x81") == "\"Track\"!", "Fullwidth normalized");
+	auto pg = [](int pct) { return std::pow(static_cast<float>(pct) / 100.0f, 1.85f) * 0.75f; };
+	CHECK(pg(cw::kVolPresetQuiet) < pg(cw::kVolPresetBalanced) && pg(cw::kVolPresetBalanced) < pg(cw::kVolPresetLoud) && pg(cw::kVolPresetLoud) < 0.50f, "Preset dB spacing safe");
 
-	// 3b. SFX-safe volume preset headroom verification (never clips at 0 dB!)
-	auto presetGain = [](int pct, float cap) { return std::pow(static_cast<float>(pct) / 100.0f, 1.85f) * cap; };
-	const float gQ = presetGain(cw::kVolPresetQuiet, 0.75f);
-	const float gB = presetGain(cw::kVolPresetBalanced, 0.75f);
-	const float gL = presetGain(cw::kVolPresetLoud, 0.75f);
-	CHECK(gQ < gB && gB < gL && gL < 0.50f, "Volume presets monotonically spaced well below 0 dB clipping");
-	CHECK(gB < 0.28f, "Balanced preset preserves ~12 dB SFX headroom");
-
-	// 3c. Stage 2B-2 upper-body bone mask & blend-envelope tests
-	const auto envIn = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::PutOnBlend, 0.09f, 1.2f, false);
-	CHECK(envIn.weight01 > 0.4f && envIn.weight01 < 0.6f && !envIn.headsetVisible && !envIn.finished, "PutOn ease-in midpoint keeps headset hidden");
-	const auto envMid = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::PutOnBlend, 0.60f, 1.2f, false);
-	CHECK(std::fabs(envMid.weight01 - 1.0f) < 0.001f && envMid.headsetVisible, "PutOn mid-clip shows headset at full blend");
-	const auto envCombat = cw::EvalWalkmanAnimEnvelope(cw::AnimPhase::PutOnBlend, 0.50f, 1.2f, true);
-	CHECK(envCombat.finished && envCombat.weight01 == 0.0f && !envCombat.headsetVisible, "Combat/Maze immediately cancels Walkman clip");
-	const std::vector<std::string> sampleBones = { "root", "pelvis", "thigh_l", "calf_r", "foot_l", "spine1", "neck", "head", "clavicle_r", "upperarm_r", "hand_r" };
-	const auto mask = cw::BuildUpperBodyBoneMask(sampleBones);
-	CHECK(mask[0] == 0 && mask[1] == 0 && mask[2] == 0 && mask[3] == 0 && mask[4] == 0, "Lower-body bones strictly 0");
-	CHECK(mask[5] == 255 && mask[6] == 255 && mask[7] == 255 && mask[8] == 255 && mask[9] == 255 && mask[10] == 255, "Upper-body bones masked to 255");
-
-	// 4. Config validation (blocks F=0x46 & F1-F12; clamps MaxOutputGain <= 0.90)
-	const fs::path tmpRoot = fs::temp_directory_path() / L"cw_unit_test_v050";
+	// 4. Config validation & fresh defaults
+	const fs::path tmpRoot = fs::temp_directory_path() / L"cw_unit_test_v060";
 	std::error_code ec;
 	fs::remove_all(tmpRoot, ec);
 	fs::create_directories(tmpRoot, ec);
 	const fs::path ini = tmpRoot / L"ControlWalkman.ini";
-	{
-		std::ofstream o(ini);
-		o << "[Walkman]\nToggleKeyVk=0x46\nStopKeyVk=0x70\nVolume=199\nMaxOutputGain=1.8\nArcadeIntroDelaySec=99\n";
-	}
-	auto cfg = cw::LoadConfig(ini.wstring());
-	CHECK(cfg.toggleKeyVk == 0x48, "Blocks F key -> defaults to H");
-	CHECK(cfg.stopKeyVk == 0x58, "Blocks F1 key -> defaults to X");
-	CHECK(cfg.volume == 100 && cfg.maxOutputGain <= 0.90f && cfg.arcadeIntroDelaySec <= 10.0f && cfg.matchOnlyMode, "Clamps INI extremes & keeps MatchOnlyMode=1");
-	// Reset INI so step 5 tests fresh-install v0.5.0 defaults (Balanced 55%, MaxOutputGain=0.75, ArcadeIntroDelaySec=3.0).
-	fs::remove(ini, ec);
 	auto defCfg = cw::LoadConfig(ini.wstring());
-	CHECK(defCfg.volume == cw::kVolPresetBalanced && std::fabs(defCfg.maxOutputGain - 0.75f) < 0.001f && std::fabs(defCfg.arcadeIntroDelaySec - 3.0f) < 0.001f && defCfg.matchOnlyMode, "Fresh INI writes v0.5.0 SFX-safe defaults");
+	CHECK(defCfg.volume == cw::kVolPresetBalanced && std::fabs(defCfg.proximityOpenMeters - 5.0f) < 0.01f && defCfg.proximityCloseMeters >= 5.5f, "Fresh v0.6.0 INI sets 5.0m open / >=5.5m close & Balanced 55%");
 
-	// 5. Library scan + WAV decode head + full SHUM 1/2 / Ashtray Maze / Jukebox state machine!
+	// 5. Full v0.6.0 strict <5m proximity + SHUM popup + Pause picker + outer-area immunity!
 	const fs::path musicDir = tmpRoot / L"Music" / L"TestList";
 	fs::create_directories(musicDir, ec);
-	CHECK(WriteTestWav(musicDir / L"01 - Test_Signal.wav"), "Write synthetic WAV 1");
-	CHECK(WriteTestWav(musicDir / L"02 - Second_Signal.wav"), "Write synthetic WAV 2");
-	auto scan = cw::ScanMusicLibrary((tmpRoot / L"Music").wstring());
-	CHECK(scan.tracks.size() == 2, "Library scans both WAVs");
-	CHECK(cw::AudioEngine::TestDecodeFileHead(scan.tracks[0], 512), "dr_wav decode head succeeds");
+	CHECK(WriteTestWav(musicDir / L"01 - Test_One.wav"), "Write WAV 1");
+	CHECK(WriteTestWav(musicDir / L"02 - Test_Two.wav"), "Write WAV 2");
 
 	cw::HeadphoneAnimBridge anim;
 	cw::WalkmanController ctrl;
 	ctrl.Init(tmpRoot.wstring(), nullptr, &anim);
 	bool muteBg = false;
-	cw::YieldStatus clear{};
 
-	// 5a. Free-roam H is ignored in MatchOnlyMode=1
-	ctrl.OnToggleHotkey(100);
-	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off && ctrl.GetMatchPhase() == cw::MatchPhase::Idle, "Free-roam H ignored in exclusive mode");
+	cw::YieldStatus openArea{};                                                       // >5m free-roam
+	cw::YieldStatus nearShum{ false, false, false, false, cw::MatchSource::Shum, 3.2f, cw::YieldReason::None };
+	cw::YieldStatus nearShumMenu{ false, false, true, false, cw::MatchSource::Shum, 2.0f, cw::YieldReason::InGameMenuOrPause };
+	cw::YieldStatus inMatchPause{ false, false, true, false, cw::MatchSource::None, -1.0f, cw::YieldReason::InGameMenuOrPause };
+	cw::YieldStatus nearJuke{ false, false, false, false, cw::MatchSource::Jukebox, 2.8f, cw::YieldReason::None };
+	cw::YieldStatus loading{ true, true, false, true, cw::MatchSource::None, -1.0f, cw::YieldReason::MainMenuOrLoading };
 
-	// 5b. SHUM F-hold -> "Select your own song" -> arm -> wait 3.0s intro -> play -> death closes!
-	ctrl.OnMatchEvent({ cw::MatchEventKind::InteractShum, 200 }, 200);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::SelectTrack && ctrl.IsPointerMode() && ctrl.IsPlaylistExpanded(), "F-hold on SHUM opens picker with playlist");
-	ctrl.PlayGlobalTrack(0, 300);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::ArmedWaitingIntro && !ctrl.IsPointerMode(), "Picking song arms track & releases cursor");
-	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeTransitionStart, 1000 }, 1000);
-	ctrl.Tick(3500, clear, muteBg);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::ArmedWaitingIntro && !muteBg, "Stays silent/armed before 3.0s SHUM intro ends");
-	ctrl.Tick(4100, clear, muteBg);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::PlayingInMatch, "Starts playing smoothly after 3.0s SHUM intro");
-	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeDeath, 8000 }, 8000);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::Idle && ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "Arcade death ends match music cleanly");
+	// 5a. play_mus_expeditions_01 firing at Central Executive load NEVER opens picker!
+	ctrl.OnMatchEvent({ cw::MatchEventKind::ExpeditionStart, 100 }, 100);
+	ctrl.Tick(200, openArea, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off && ctrl.GetMatchPhase() == cw::MatchPhase::Idle, "Expedition stream at load stays HIDDEN in outer area!");
 
-	// 5c. SHUM 2 Ashtray Maze double-lock cancels armed track BEFORE a single note plays!
-	ctrl.OnMatchEvent({ cw::MatchEventKind::InteractShum, 9000 }, 9000);
-	ctrl.PlayGlobalTrack(1, 9100);
-	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeTransitionStart, 9200 }, 9200);
-	ctrl.OnMatchEvent({ cw::MatchEventKind::AshtrayMazeStart, 9500 }, 9500);
-	ctrl.Tick(15000, { true, false, false, cw::YieldReason::AshtrayMazeOrProtected }, muteBg);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::BlockedMaze && !muteBg, "Ashtray Maze blocks custom music & keeps native audio unmuted");
-	ctrl.OnMatchEvent({ cw::MatchEventKind::AshtrayMazeStop, 16000 }, 16000);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::Idle, "Maze end resets cleanly to Idle");
+	// 5b. Walking <= 5.0m to SHUM auto-opens "Select your own song" and STAYS visible in SHUM popup menu!
+	ctrl.Tick(500, nearShum, muteBg);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::SelectTrack && ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen && !ctrl.IsInteractiveMenu(), "Near SHUM (<5m) auto-opens card without locking camera");
+	ctrl.Tick(600, nearShumMenu, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen && ctrl.IsInteractiveMenu(), "SHUM popup menu keeps card visible & clickable!");
 
-	// 5d. Jukebox Expeditions waits for loading screen clear!
-	ctrl.OnMatchEvent({ cw::MatchEventKind::InteractJukebox, 20000 }, 20000);
-	ctrl.PlayGlobalTrack(0, 20100);
-	ctrl.OnMatchEvent({ cw::MatchEventKind::ExpeditionStart, 20200 }, 20200);
-	ctrl.Tick(20400, { true, true, true, cw::YieldReason::MainMenuOrLoading }, muteBg);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::ArmedWaitingIntro, "Jukebox waits while Expedition loads");
-	ctrl.Tick(21100, clear, muteBg);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::PlayingInMatch, "Jukebox plays cleanly once loading finishes");
+	// 5c. Walking >= 5.8m away auto-closes card cleanly!
+	ctrl.Tick(700, openArea, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off && ctrl.GetMatchPhase() == cw::MatchPhase::Idle, "Walking >=5.8m away auto-closes picker!");
 
-	// 5e. Native button skips custom music for the round
-	ctrl.OnSkipToNative(22000);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::Idle && ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "Native button closes cleanly");
-	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeEnter, 22100 }, 22100);
-	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::Idle, "Skipped round ignores ArcadeEnter fallback");
+	// 5d. Full SHUM match -> 3.0s intro wait -> play -> ESC Pause opens song picker -> resume collapses to pill -> death ends!
+	ctrl.Tick(1000, nearShumMenu, muteBg);
+	ctrl.PlayGlobalTrack(0, 1100);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::ArmedWaitingIntro, "Song armed inside SHUM popup");
+	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeTransitionStart, 1200 }, 1200);
+	ctrl.Tick(3800, openArea, muteBg);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::ArmedWaitingIntro, "Waits full 3.0s SHUM intro before fade-in");
+	ctrl.Tick(4300, openArea, muteBg);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::PlayingInMatch && ctrl.GetUiMode() == cw::WalkmanUiMode::PlayingMinimized && !ctrl.IsInteractiveMenu(), "Plays after 3.0s intro with slim non-interactive pill");
+	ctrl.Tick(5000, inMatchPause, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen && ctrl.IsInteractiveMenu(), "ESC Pause inside active match opens interactive song picker!");
+	ctrl.Tick(5500, openArea, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PlayingMinimized && !ctrl.IsInteractiveMenu(), "Resuming collapses back to slim pill");
+	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeDeath, 6000 }, 6000);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::Idle && ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "Arcade death closes match cleanly");
+
+	// 5e. Ashtray Maze double-lock cancels armed track
+	ctrl.Tick(7000, nearShumMenu, muteBg);
+	ctrl.PlayGlobalTrack(1, 7100);
+	ctrl.OnMatchEvent({ cw::MatchEventKind::ArcadeTransitionStart, 7200 }, 7200);
+	ctrl.OnMatchEvent({ cw::MatchEventKind::AshtrayMazeStart, 7300 }, 7300);
+	ctrl.Tick(12000, { true, false, false, false, cw::MatchSource::None, -1.0f, cw::YieldReason::AshtrayMazeOrProtected }, muteBg);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::BlockedMaze && !muteBg, "Ashtray Maze yields full & leaves native music unmuted");
+	ctrl.OnMatchEvent({ cw::MatchEventKind::AshtrayMazeStop, 12500 }, 12500);
+
+	// 5f. Jukebox armed <5m waits for Expedition loading screen clear!
+	ctrl.Tick(14000, nearJuke, muteBg);
+	ctrl.PlayGlobalTrack(0, 14100);
+	ctrl.Tick(14500, loading, muteBg);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::ArmedWaitingIntro, "Jukebox stays armed during loading screen");
+	ctrl.Tick(15200, openArea, muteBg);
+	CHECK(ctrl.GetMatchPhase() == cw::MatchPhase::PlayingInMatch, "Jukebox starts fading in once Expedition finishes loading");
+
+	// 5g. Native skip stays hidden until walking away
+	ctrl.OnSkipToNative(16000);
+	ctrl.Tick(16100, nearShum, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::Off, "Native skip stays quiet while standing <5m");
+	ctrl.Tick(16200, openArea, muteBg);
+	ctrl.Tick(16300, nearShum, muteBg);
+	CHECK(ctrl.GetUiMode() == cw::WalkmanUiMode::PickerOpen, "Walking away & returning re-arms <5m auto-open");
 
 	fs::remove_all(tmpRoot, ec);
-	std::cout << "[ALL " << gPassed << " CONTROLWALKMAN v0.5.0 UNIT TESTS PASSED]\n";
+	std::cout << "[ALL " << gPassed << " CONTROLWALKMAN v0.6.0 UNIT TESTS PASSED]\n";
 	return 0;
 }

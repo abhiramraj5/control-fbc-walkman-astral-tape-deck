@@ -14,7 +14,7 @@ namespace cw
 		void SetGameMusicMuted(bool mute);
 		bool IsReady() const { return mReady; }
 		void DrainMatchEvents(std::vector<MatchEvent>& out);
-		YieldStatus PollYield(bool windowMinimized);
+		YieldStatus PollYield(bool windowMinimized, float openMeters, float closeMeters);
 
 	private:
 		bool mReady = false;

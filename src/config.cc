@@ -19,19 +19,6 @@ namespace cw
 			WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
 			return s;
 		}
-
-		int ReadVk(const std::wstring& ini, const wchar_t* key, int defVal)
-		{
-			wchar_t buf[64]{};
-			GetPrivateProfileStringW(L"Walkman", key, L"", buf, 64, ini.c_str());
-			if (!buf[0]) return defVal;
-			wchar_t* endp = nullptr;
-			long v = std::wcstol(buf, &endp, 0);
-			if (endp == buf || v <= 0 || v >= 255) return defVal;
-			// Block 'F' (0x46 = Interact) and F1..F12 (0x70..0x7B) to preserve native Control bindings.
-			if (v == 0x46 || (v >= VK_F1 && v <= VK_F12)) return defVal;
-			return static_cast<int>(v);
-		}
 	}
 
 	WalkmanConfig LoadConfig(const std::wstring& iniPath)
@@ -42,8 +29,6 @@ namespace cw
 			SaveConfig(iniPath, c);
 			return c;
 		}
-		c.toggleKeyVk = ReadVk(iniPath, L"ToggleKeyVk", 0x48);
-		c.stopKeyVk = ReadVk(iniPath, L"StopKeyVk", 0x58);
 		c.volume = std::clamp<int>(GetPrivateProfileIntW(L"Walkman", L"Volume", kVolPresetBalanced, iniPath.c_str()), 0, 100);
 		c.shuffle = GetPrivateProfileIntW(L"Walkman", L"Shuffle", 1, iniPath.c_str()) != 0;
 		int rep = GetPrivateProfileIntW(L"Walkman", L"RepeatMode", 0, iniPath.c_str());
@@ -51,14 +36,16 @@ namespace cw
 		int pb = GetPrivateProfileIntW(L"Walkman", L"PauseBehavior", 1, iniPath.c_str());
 		c.pauseBehavior = (pb >= 0 && pb <= 2) ? static_cast<PauseBehavior>(pb) : PauseBehavior::Mute;
 		c.clickSfx = GetPrivateProfileIntW(L"Walkman", L"ClickSfx", 1, iniPath.c_str()) != 0;
-		c.gamepadCombo = GetPrivateProfileIntW(L"Walkman", L"GamepadCombo", 1, iniPath.c_str()) != 0;
 		c.enableHeadphoneAnim = GetPrivateProfileIntW(L"Walkman", L"EnableHeadphoneAnim", 0, iniPath.c_str()) != 0;
 		c.muteAmbientGameMusic = GetPrivateProfileIntW(L"Walkman", L"MuteAmbientGameMusic", 1, iniPath.c_str()) != 0;
-		c.matchOnlyMode = GetPrivateProfileIntW(L"Walkman", L"MatchOnlyMode", 1, iniPath.c_str()) != 0;
 
 		wchar_t buf[128]{};
-		GetPrivateProfileStringW(L"Walkman", L"AutoMinimizeSec", L"5.0", buf, 128, iniPath.c_str());
-		c.autoMinimizeSec = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 1.0, 30.0));
+		GetPrivateProfileStringW(L"Walkman", L"ProximityOpenMeters", L"5.0", buf, 128, iniPath.c_str());
+		c.proximityOpenMeters = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 1.5, 10.0));
+
+		GetPrivateProfileStringW(L"Walkman", L"ProximityCloseMeters", L"5.8", buf, 128, iniPath.c_str());
+		const float rawClose = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 2.0, 12.0));
+		c.proximityCloseMeters = std::max(rawClose, c.proximityOpenMeters + 0.5f);
 
 		GetPrivateProfileStringW(L"Walkman", L"ArcadeIntroDelaySec", L"3.0", buf, 128, iniPath.c_str());
 		c.arcadeIntroDelaySec = static_cast<float>(std::clamp(std::wcstod(buf, nullptr), 0.5, 10.0));
@@ -87,47 +74,41 @@ namespace cw
 	{
 		char buf[1280]{};
 		int n = std::snprintf(buf, sizeof(buf),
-			"; ControlWalkman v0.5.0 configuration (razzprime23, MIT License)\r\n"
-			"; Exclusive mode: SHUM 1 + SHUM 2 (all arcade modes EXCEPT Ashtray Maze) + Jukebox (Expeditions)\r\n"
+			"; FBC Walkman: Astral Tape Deck (ControlWalkman v0.6.0) - razzprime23 (MIT License)\r\n"
+			"; STRICTLY exclusive to SHUM 1, SHUM 2 (all arcade modes EXCEPT Ashtray Maze), and Jukebox (Expeditions)\r\n"
+			"; No 'H' hotkey on foot — auto-opens ONLY within 5m of SHUM 1/2 or Jukebox, and in Pause during a match!\r\n"
 			"; Drop your own .mp3/.flac/.wav/.ogg/.m4a songs into plugins\\ControlWalkman\\Music\\<Playlist>\\\r\n"
 			"[Walkman]\r\n"
-			"; Virtual-key hex codes (default 0x48 = H, 0x58 = X; F and F1-F12 are reserved/blocked)\r\n"
-			"ToggleKeyVk=0x%02X\r\n"
-			"StopKeyVk=0x%02X\r\n"
-			"; Recommended volume presets: Quiet=35, Balanced=55 (default), Loud=75\r\n"
+			"; Recommended SFX-safe volume presets: Quiet=35, Balanced=55 (default), Loud=75\r\n"
 			"Volume=%d\r\n"
 			"Shuffle=%d\r\n"
 			"RepeatMode=%d\r\n"
-			"AutoMinimizeSec=%.1f\r\n"
+			"; Proximity auto-open/close distance in meters (SHUM 1/2 & Jukebox ONLY)\r\n"
+			"ProximityOpenMeters=%.1f\r\n"
+			"ProximityCloseMeters=%.1f\r\n"
 			"; Wait time after SHUM intro triggers so arcade music finishes before custom song fades in\r\n"
 			"ArcadeIntroDelaySec=%.1f\r\n"
 			"FadeInSec=%.1f\r\n"
 			"FadeOutSec=%.1f\r\n"
-			"; 1 = Exclusive to SHUM 1/2 (except Ashtray Maze) & Jukebox | 0 = Also allow H in free-roam\r\n"
-			"MatchOnlyMode=%d\r\n"
 			"; PauseBehavior: 0 = Duck25, 1 = Mute, 2 = KeepFull\r\n"
 			"PauseBehavior=%d\r\n"
 			"ClickSfx=%d\r\n"
-			"GamepadCombo=%d\r\n"
-			"; Stage 2B-2 Walkman clip bridge (falls back cleanly to cassette click SFX when clip is unmounted)\r\n"
 			"EnableHeadphoneAnim=%d\r\n"
 			"MuteAmbientGameMusic=%d\r\n"
 			"; Headroom cap protecting dodge/shield/evade/levitate/pickup SFX (0.40..0.90, default 0.75)\r\n"
 			"MaxOutputGain=%.2f\r\n"
 			"OverlayScale=%.2f\r\n"
 			"LastPlaylist=%s\r\n",
-			c.toggleKeyVk, c.stopKeyVk,
 			std::clamp(c.volume, 0, 100),
 			c.shuffle ? 1 : 0,
 			static_cast<int>(c.repeat),
-			std::clamp(static_cast<double>(c.autoMinimizeSec), 1.0, 30.0),
+			std::clamp(static_cast<double>(c.proximityOpenMeters), 1.5, 10.0),
+			std::clamp(static_cast<double>(std::max(c.proximityCloseMeters, c.proximityOpenMeters + 0.5f)), 2.0, 12.0),
 			std::clamp(static_cast<double>(c.arcadeIntroDelaySec), 0.5, 10.0),
 			std::clamp(static_cast<double>(c.fadeInSec), 0.2, 5.0),
 			std::clamp(static_cast<double>(c.fadeOutSec), 0.2, 5.0),
-			c.matchOnlyMode ? 1 : 0,
 			static_cast<int>(c.pauseBehavior),
 			c.clickSfx ? 1 : 0,
-			c.gamepadCombo ? 1 : 0,
 			c.enableHeadphoneAnim ? 1 : 0,
 			c.muteAmbientGameMusic ? 1 : 0,
 			std::clamp(static_cast<double>(c.maxOutputGain), 0.40, 0.90),

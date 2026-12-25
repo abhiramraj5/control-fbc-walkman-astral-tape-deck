@@ -32,24 +32,28 @@ namespace cw
 		const bool isResume = StartsWith(s, "resume_");
 		const bool isPlay = StartsWith(s, "play_") || StartsWith(s, "mus_maze_");
 
-		// 1. SHUM 1 & SHUM 2 arcade lifecycle events (handled by match controller; Maze still overrides!)
+		// 1. SHUM 1 & SHUM 2 3D arcade cabinet loop emitter (exact <5m proximity anchor!)
+		if (Contains(s, "awe_arcade_machine_loop"))
+			return isStop ? WwiseEventClass::ArcadeLoopStop : WwiseEventClass::ArcadeLoopStart;
+
+		// 2. SHUM 1 & SHUM 2 arcade lifecycle events
 		if (Contains(s, "awe_arcade_begin_transition") || Contains(s, "awe_arcade_enter"))
 			return WwiseEventClass::ArcadeStart;
 		if (Contains(s, "awe_arcade_death"))
 			return WwiseEventClass::ArcadeEnd;
 
-		// 2. Jukebox / Expeditions music start
+		// 3. Jukebox / Expeditions emitter & stream (NOTE: streams at Central Executive load; NEVER opens picker alone!)
 		if (Contains(s, "mus_expeditions_") && !isStop && !isPause)
 			return WwiseEventClass::ExpeditionStart;
 
-		// 3. Main Menu music
+		// 4. Main Menu music
 		if (Contains(s, "play_menu_music_") || Contains(s, "stop_menu_music_") || Contains(s, "mus_menu"))
 		{
 			if (isStop || isPause) return WwiseEventClass::MenuStop;
 			if (isPlay || isResume) return WwiseEventClass::MenuStart;
 		}
 
-		// 4. PROTECTED: Ashtray Maze (Take Control) & DLC01 Jallujuna — 100% untouched!
+		// 5. PROTECTED: Ashtray Maze (Take Control) & DLC01 Jallujuna — 100% untouched!
 		const bool isProtected =
 			Contains(s, "research_maze") ||
 			Contains(s, "mus_maze") ||
@@ -101,7 +105,6 @@ namespace cw
 	{
 		if (!displayTextUtf8 || !*displayTextUtf8) return MatchSource::None;
 		std::string s = ToLower(displayTextUtf8);
-		// Normalize UTF-8 'ü' (0xC3 0xBC) and 'Ü' (0xC3 0x9C) to ASCII 'u' so both SHUM and SHÜM match!
 		for (size_t i = 0; i + 1 < s.size(); ++i)
 		{
 			if (static_cast<unsigned char>(s[i]) == 0xC3 &&
@@ -110,7 +113,6 @@ namespace cw
 				s.replace(i, 2, "u");
 			}
 		}
-		// Never arm on an explicit Ashtray Maze prompt.
 		if (Contains(s, "ashtray") || Contains(s, "take control"))
 			return MatchSource::None;
 		if (Contains(s, "jukebox") || Contains(s, "expedition"))
@@ -151,14 +153,18 @@ namespace cw
 		mMenuActive = 0;
 	}
 
-	YieldStatus WwiseYieldTracker::Evaluate(uint64_t nowMs, bool gamePaused, bool inMenu, bool inLoading) const
+	YieldStatus WwiseYieldTracker::Evaluate(uint64_t nowMs, bool windowMinimized, bool isGameOn, bool isMenuOn, bool isLoadingOn) const
 	{
 		const bool protLive = (mProtectedActive > 0) && (nowMs - mLastProtectedMs < 480000ull);
 		const bool menuLive = (mMenuActive > 0) && (nowMs - mLastMenuMs < 600000ull);
 
-		if (protLive) return { true, false, inLoading, YieldReason::AshtrayMazeOrProtected };
-		if (inLoading || inMenu || menuLive) return { true, true, inLoading, YieldReason::MainMenuOrLoading };
-		if (gamePaused) return { true, true, false, YieldReason::PauseMenu };
-		return { false, false, false, YieldReason::None };
+		if (protLive) return { true, false, isMenuOn && isGameOn, isLoadingOn, MatchSource::None, -1.0f, YieldReason::AshtrayMazeOrProtected };
+		// Main Menu, Loading Screen, or minimized window -> ALWAYS hide & stay silent!
+		if (windowMinimized || isLoadingOn || !isGameOn || menuLive)
+			return { true, true, false, isLoadingOn, MatchSource::None, -1.0f, YieldReason::MainMenuOrLoading };
+		// In-game menu (SHUM popup, Expeditions popup, or ESC Pause!) -> DO NOT hide! Controller decides visibility!
+		if (isMenuOn)
+			return { false, false, true, false, MatchSource::None, -1.0f, YieldReason::InGameMenuOrPause };
+		return { false, false, false, false, MatchSource::None, -1.0f, YieldReason::None };
 	}
 }

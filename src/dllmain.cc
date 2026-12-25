@@ -69,7 +69,7 @@ namespace
 		gWwise->Init(isDx11);
 
 		cw::hud::Init(isDx11, gCtrl, gWwise);
-		cw::log::Info("ControlWalkman v0.5.0 ready! Exclusive SHUM 1/2 (except Ashtray Maze) + Jukebox; SFX-safe presets (Quiet/Balanced/Loud); F-hold opens 'Select your own song'.");
+		cw::log::Info("ControlWalkman v0.6.0 ready! Strict <5m auto-open on SHUM 1/2 (except Ashtray Maze) & Jukebox ONLY; NO 'H' key; Pause opens song picker during matches.");
 		return 0;
 	}
 }

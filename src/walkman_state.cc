@@ -36,6 +36,8 @@ namespace cw
 		RebuildPlaylistsLocked();
 		if (std::find(mPlaylists.begin(), mPlaylists.end(), mActivePlaylist) == mPlaylists.end())
 			mActivePlaylist = "All";
+		if (mActivePlaylist == "Liked" && mLiked.empty())
+			mActivePlaylist = "All";
 		RebuildQueueLocked(static_cast<uint32_t>(GetTickCount64()));
 		return true;
 	}
@@ -88,8 +90,6 @@ namespace cw
 		mQueueCursor = 0;
 	}
 
-	void WalkmanController::MarkInteractionLocked(uint64_t nowMs) { mLastInteractMs = nowMs; }
-
 	void WalkmanController::SaveConfigIfDirtyLocked(uint64_t nowMs)
 	{
 		if (mConfigDirty && (nowMs - mLastSaveMs > 1200ull))
@@ -102,9 +102,11 @@ namespace cw
 
 	void WalkmanController::StartTrackNowLocked(size_t globalIdx, float fadeInSec, uint64_t nowMs)
 	{
+		(void)nowMs;
 		if (globalIdx >= mLib.tracks.size()) return;
 		mCurrentGlobalIdx = globalIdx;
 		mMatchActiveAudio = true;
+		mInsideMatchMode = true;
 		if (mAudio)
 		{
 			mAudio->PlayTrack(mLib.tracks[globalIdx], fadeInSec);
@@ -112,10 +114,8 @@ namespace cw
 		}
 		if (mAnim) mAnim->TriggerPutOn();
 		mMatchPhase.store(static_cast<int>(MatchPhase::PlayingInMatch), std::memory_order_release);
-		MarkInteractionLocked(nowMs);
 		log::Info("MatchMusic PLAY [%s] (fadeIn=%.1fs, vol=%d%%)",
-			mMatchSource == MatchSource::Jukebox ? "JUKEBOX" : (mMatchSource == MatchSource::Shum ? "SHUM" : "FREE"),
-			fadeInSec, mCfg.volume);
+			mMatchSource == MatchSource::Jukebox ? "JUKEBOX" : "SHUM", fadeInSec, mCfg.volume);
 	}
 
 	void WalkmanController::PlayQueuePosLocked(size_t pos, float fadeInSec, uint64_t nowMs)
@@ -129,15 +129,14 @@ namespace cw
 
 	void WalkmanController::OpenMatchPickerLocked(MatchSource src, uint64_t nowMs)
 	{
+		(void)nowMs;
 		mMatchSource = src;
-		mSkippedNativeThisRound = false;
 		mPlaylistExpanded.store(true, std::memory_order_release);
-		mPointerMode.store(true, std::memory_order_release);
 		mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
 		mMatchPhase.store(static_cast<int>(MatchPhase::SelectTrack), std::memory_order_release);
 		if (mAudio && mCfg.clickSfx) mAudio->PlayClickSfx(true);
-		MarkInteractionLocked(nowMs);
-		log::Info("MatchMusic PICKER OPEN ('Select your own song', source=%s)", src == MatchSource::Jukebox ? "JUKEBOX" : "SHUM");
+		log::Info("MatchMusic AUTO-OPEN (<%.1fm, source=%s)", mCfg.proximityOpenMeters,
+			src == MatchSource::Jukebox ? "JUKEBOX" : "SHUM");
 	}
 
 	void WalkmanController::BeginMatchFadeOutLocked(const char* reason)
@@ -149,13 +148,13 @@ namespace cw
 		if (mMatchActiveAudio && mAnim)
 			mAnim->TriggerTakeOff();
 		mMatchActiveAudio = false;
+		mInsideMatchMode = false;
 		mArmedGlobalIdx = static_cast<size_t>(-1);
 		mCurrentGlobalIdx = static_cast<size_t>(-1);
 		mIntroTriggered = false;
 		mSawLoadingAfterArm = false;
 		mMatchSource = MatchSource::None;
-		mSkippedNativeThisRound = false;
-		mPointerMode.store(false, std::memory_order_release);
+		mInteractiveMenu.store(false, std::memory_order_release);
 		mPlaylistExpanded.store(false, std::memory_order_release);
 		mUiMode.store(static_cast<int>(WalkmanUiMode::Off), std::memory_order_release);
 		mMatchPhase.store(static_cast<int>(MatchPhase::Idle), std::memory_order_release);
@@ -173,10 +172,12 @@ namespace cw
 			// DOUBLE LOCK: Never touch Ashtray Maze (Take Control)!
 			if (mAudio) mAudio->Stop();
 			mMatchActiveAudio = false;
+			mInsideMatchMode = false;
 			mArmedGlobalIdx = static_cast<size_t>(-1);
 			mCurrentGlobalIdx = static_cast<size_t>(-1);
 			mIntroTriggered = false;
-			mPointerMode.store(false, std::memory_order_release);
+			mSawLoadingAfterArm = false;
+			mInteractiveMenu.store(false, std::memory_order_release);
 			mPlaylistExpanded.store(false, std::memory_order_release);
 			mMatchPhase.store(static_cast<int>(MatchPhase::BlockedMaze), std::memory_order_release);
 			mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
@@ -195,36 +196,29 @@ namespace cw
 		case MatchEventKind::InteractShum:
 		case MatchEventKind::InteractJukebox:
 			if (phase == MatchPhase::BlockedMaze) return;
-			OpenMatchPickerLocked(ev.kind == MatchEventKind::InteractJukebox ? MatchSource::Jukebox : MatchSource::Shum, nowMs);
+			if (!mInsideMatchMode)
+			{
+				mSkippedNativeWhileNear = false;
+				OpenMatchPickerLocked(ev.kind == MatchEventKind::InteractJukebox ? MatchSource::Jukebox : MatchSource::Shum, nowMs);
+			}
 			break;
 
 		case MatchEventKind::ArcadeTransitionStart:
 		case MatchEventKind::ArcadeEnter:
-			if (phase == MatchPhase::BlockedMaze || mSkippedNativeThisRound) return;
+			if (phase == MatchPhase::BlockedMaze || mSkippedNativeWhileNear) return;
 			mMatchSource = MatchSource::Shum;
+			mInsideMatchMode = true;
 			if (!mIntroTriggered)
 			{
 				mIntroTriggered = true;
 				mIntroTriggerMs = nowMs;
 				log::Info("SHUM intro started -> waiting %.1fs before %.1fs fade-in", mCfg.arcadeIntroDelaySec, mCfg.fadeInSec);
 			}
-			// Localization-safe fallback: if player didn't hit F-hold picker earlier, open "Select your own song" now.
-			if (phase == MatchPhase::Idle)
-				OpenMatchPickerLocked(MatchSource::Shum, nowMs);
 			break;
 
 		case MatchEventKind::ExpeditionStart:
-			if (phase == MatchPhase::BlockedMaze || mSkippedNativeThisRound) return;
-			mMatchSource = MatchSource::Jukebox;
-			if (!mIntroTriggered)
-			{
-				mIntroTriggered = true;
-				mIntroTriggerMs = nowMs;
-				mSawLoadingAfterArm = false;
-				log::Info("JUKEBOX Expedition detected -> waiting for load clear before %.1fs fade-in", mCfg.fadeInSec);
-			}
-			if (phase == MatchPhase::Idle)
-				OpenMatchPickerLocked(MatchSource::Jukebox, nowMs);
+			// NOTE: play_mus_expeditions_01 fires right after Central Executive loads — NEVER open picker from this event!
+			// Only used as a 3D anchor inside WwiseBridge + secondary confirmation after loading screen clears.
 			break;
 
 		case MatchEventKind::ArcadeDeath:
@@ -251,18 +245,9 @@ namespace cw
 			mYieldedFull = yield.shouldYieldFull;
 			mHiddenByMenu = yield.hideHud;
 			mYieldReason = yield.reason;
+			mNearDistMeters = yield.nearDistMeters;
 
 			auto phase = static_cast<MatchPhase>(mMatchPhase.load(std::memory_order_acquire));
-
-			if (yield.hideHud)
-			{
-				mPointerMode.store(false, std::memory_order_release);
-				mPlaylistExpanded.store(false, std::memory_order_release);
-			}
-
-			// Track loading screen clearance for Jukebox Expeditions
-			if (phase == MatchPhase::ArmedWaitingIntro && mIntroTriggered && yield.inLoading)
-				mSawLoadingAfterArm = true;
 
 			// Ashtray Maze auto-hide badge once banner timer expires
 			if (phase == MatchPhase::BlockedMaze && nowMs >= mMazeBlockedUntilMs && yield.reason != YieldReason::AshtrayMazeOrProtected)
@@ -272,26 +257,105 @@ namespace cw
 				phase = MatchPhase::Idle;
 			}
 
-			// Launch armed track once SHUM intro stinger ends (or Jukebox expedition load completes)!
+			// STRICT <5m PROXIMITY STATE (outer open area / free-roam stays 100% hidden & silent!)
+			if (phase != MatchPhase::BlockedMaze && !yield.hideHud)
+			{
+				const bool nearValid = (yield.nearSource != MatchSource::None);
+				if (!nearValid && !mInsideMatchMode && !mIntroTriggered)
+				{
+					mSkippedNativeWhileNear = false;
+					if (phase == MatchPhase::SelectTrack || phase == MatchPhase::ArmedWaitingIntro)
+					{
+						// Player walked >= 5.8m away from SHUM 1/2 / Jukebox without entering a match -> auto-close cleanly!
+						mArmedGlobalIdx = static_cast<size_t>(-1);
+						mCurrentGlobalIdx = static_cast<size_t>(-1);
+						mMatchSource = MatchSource::None;
+						mPlaylistExpanded.store(false, std::memory_order_release);
+						mUiMode.store(static_cast<int>(WalkmanUiMode::Off), std::memory_order_release);
+						mMatchPhase.store(static_cast<int>(MatchPhase::Idle), std::memory_order_release);
+						phase = MatchPhase::Idle;
+						log::Info("MatchMusic AUTO-CLOSE (walked >= %.1fm away)", mCfg.proximityCloseMeters);
+					}
+				}
+				else if (nearValid && phase == MatchPhase::Idle && !mSkippedNativeWhileNear)
+				{
+					OpenMatchPickerLocked(yield.nearSource, nowMs);
+					phase = MatchPhase::SelectTrack;
+				}
+			}
+
+			// Track loading screen clearance for Jukebox Expeditions (armed while near Jukebox)
+			if (phase == MatchPhase::ArmedWaitingIntro && mArmedGlobalIdx < mLib.tracks.size() && yield.inLoading)
+			{
+				mSawLoadingAfterArm = true;
+				if (mMatchSource == MatchSource::Jukebox)
+				{
+					mInsideMatchMode = true;
+					mIntroTriggered = true;
+					mIntroTriggerMs = nowMs;
+				}
+			}
+
+			// Launch armed track once SHUM intro stinger ends (or Jukebox Expedition finishes loading!)
 			if (phase == MatchPhase::ArmedWaitingIntro &&
 				mArmedGlobalIdx < mLib.tracks.size() &&
 				mIntroTriggered &&
-				!yield.shouldYieldFull &&
+				!yield.hideHud &&
 				!yield.inLoading &&
-				yield.reason == YieldReason::None)
+				yield.reason != YieldReason::AshtrayMazeOrProtected)
 			{
-				const uint64_t waitMs = (mMatchSource == MatchSource::Jukebox)
-					? static_cast<uint64_t>(mSawLoadingAfterArm ? 600ull : 1500ull)
-					: static_cast<uint64_t>(std::max(0.5f, mCfg.arcadeIntroDelaySec) * 1000.0f);
-				if (nowMs - mIntroTriggerMs >= waitMs)
+				const bool isJuke = (mMatchSource == MatchSource::Jukebox);
+				const uint64_t waitMs = isJuke ? 600ull : static_cast<uint64_t>(std::max(0.5f, mCfg.arcadeIntroDelaySec) * 1000.0f);
+				if ((!isJuke || mSawLoadingAfterArm) && (nowMs - mIntroTriggerMs >= waitMs))
 				{
 					const size_t idx = mArmedGlobalIdx;
 					mArmedGlobalIdx = static_cast<size_t>(-1);
 					StartTrackNowLocked(idx, mCfg.fadeInSec, nowMs);
-					mPointerMode.store(false, std::memory_order_release);
-					mPlaylistExpanded.store(false, std::memory_order_release);
-					mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
 					phase = MatchPhase::PlayingInMatch;
+				}
+			}
+
+			// Visibility & interactivity rules:
+			//  - Main Menu / Loading Screen -> ALWAYS hidden!
+			//  - Near SHUM 1/2 / Jukebox (<= 5m) -> Show "Select your own song" card (stays VISIBLE during SHUM/Jukebox popup menu!)
+			//  - Active match + Pause menu (ESC) -> Expand interactive song picker right in Pause settings!
+			//  - Active match + Gameplay -> Slim non-interactive 320x48 pill (no 'H' key, zero weapon hijack!)
+			const bool interactiveNow = !yield.hideHud && yield.inGameMenuOrPause &&
+				(phase == MatchPhase::SelectTrack || phase == MatchPhase::ArmedWaitingIntro || phase == MatchPhase::PlayingInMatch);
+			mInteractiveMenu.store(interactiveNow, std::memory_order_release);
+
+			if (!yield.hideHud)
+			{
+				if (phase == MatchPhase::SelectTrack)
+				{
+					mPlaylistExpanded.store(true, std::memory_order_release);
+					mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
+				}
+				else if (phase == MatchPhase::ArmedWaitingIntro)
+				{
+					if (yield.inGameMenuOrPause)
+					{
+						mPlaylistExpanded.store(true, std::memory_order_release);
+						mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
+					}
+					else
+					{
+						mPlaylistExpanded.store(false, std::memory_order_release);
+						mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
+					}
+				}
+				else if (phase == MatchPhase::PlayingInMatch)
+				{
+					if (yield.inGameMenuOrPause)
+					{
+						mPlaylistExpanded.store(true, std::memory_order_release);
+						mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
+					}
+					else
+					{
+						mPlaylistExpanded.store(false, std::memory_order_release);
+						mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
+					}
 				}
 			}
 
@@ -299,9 +363,9 @@ namespace cw
 			{
 				const bool pauseAudio = (phase == MatchPhase::BlockedMaze) ||
 					(yield.reason == YieldReason::AshtrayMazeOrProtected) ||
-					(yield.reason == YieldReason::PauseMenu && mCfg.pauseBehavior == PauseBehavior::Mute) ||
-					(yield.hideHud && mCfg.pauseBehavior == PauseBehavior::Mute);
-				const bool duckPause = (yield.reason == YieldReason::PauseMenu || yield.hideHud) && mCfg.pauseBehavior == PauseBehavior::Duck25;
+					(yield.hideHud && mCfg.pauseBehavior == PauseBehavior::Mute) ||
+					(phase == MatchPhase::PlayingInMatch && yield.inGameMenuOrPause && mCfg.pauseBehavior == PauseBehavior::Mute);
+				const bool duckPause = (phase == MatchPhase::PlayingInMatch && yield.inGameMenuOrPause && mCfg.pauseBehavior == PauseBehavior::Duck25);
 				mAudio->SetGamePaused(pauseAudio);
 				mAudio->SetDucking(duckPause, duckPause ? 0.25f : 1.0f);
 
@@ -310,15 +374,6 @@ namespace cw
 					!snap.fadingOut && !yield.shouldYieldFull;
 				outShouldMuteAmbientMusic = mCfg.muteAmbientGameMusic && activelyPlaying;
 
-				if (phase == MatchPhase::PlayingInMatch &&
-					snap.hasTrack && !snap.pausedByUser && !yield.shouldYieldFull &&
-					mUiMode.load() == static_cast<int>(WalkmanUiMode::PickerOpen) &&
-					!mPlaylistExpanded.load() &&
-					(nowMs - mLastInteractMs) >= static_cast<uint64_t>(std::max(mCfg.autoMinimizeSec, 5.0f) * 1000.0f))
-				{
-					mPointerMode.store(false, std::memory_order_release);
-					mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
-				}
 				if (phase == MatchPhase::PlayingInMatch && mAudio->ConsumeNaturalFinish())
 					wantNext = true;
 			}
@@ -327,124 +382,31 @@ namespace cw
 		if (wantNext) NextTrack(true, nowMs);
 	}
 
-	void WalkmanController::OnToggleHotkey(uint64_t nowMs)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		const auto phase = static_cast<MatchPhase>(mMatchPhase.load(std::memory_order_acquire));
-		const auto cur = static_cast<WalkmanUiMode>(mUiMode.load(std::memory_order_acquire));
-
-		// Exclusive mode: 'H' does NOTHING in free-roam (only active inside SHUM 1/2 & Jukebox!).
-		if (cur == WalkmanUiMode::Off && mCfg.matchOnlyMode && phase == MatchPhase::Idle)
-			return;
-		if (phase == MatchPhase::BlockedMaze)
-			return;
-
-		if (cur == WalkmanUiMode::Off)
-		{
-			OpenMatchPickerLocked(MatchSource::None, nowMs);
-		}
-		else if (cur == WalkmanUiMode::PickerOpen)
-		{
-			mPointerMode.store(false, std::memory_order_release);
-			mPlaylistExpanded.store(false, std::memory_order_release);
-			const bool keepPill = (phase == MatchPhase::PlayingInMatch || phase == MatchPhase::ArmedWaitingIntro);
-			mUiMode.store(static_cast<int>(keepPill ? WalkmanUiMode::PlayingMinimized : WalkmanUiMode::Off), std::memory_order_release);
-		}
-		else
-		{
-			mPointerMode.store(true, std::memory_order_release);
-			mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
-			MarkInteractionLocked(nowMs);
-		}
-	}
-
 	void WalkmanController::OnSkipToNative(uint64_t nowMs)
 	{
+		(void)nowMs;
 		std::lock_guard<std::mutex> lk(mMutex);
 		if (mMatchActiveAudio && mAudio) mAudio->FadeOutAndStop(0.6f);
 		else if (mAudio) mAudio->Stop();
 		mMatchActiveAudio = false;
+		mInsideMatchMode = false;
 		mArmedGlobalIdx = static_cast<size_t>(-1);
 		mCurrentGlobalIdx = static_cast<size_t>(-1);
-		mSkippedNativeThisRound = true;
-		mPointerMode.store(false, std::memory_order_release);
+		mIntroTriggered = false;
+		mSawLoadingAfterArm = false;
+		mSkippedNativeWhileNear = true;
+		mInteractiveMenu.store(false, std::memory_order_release);
 		mPlaylistExpanded.store(false, std::memory_order_release);
 		mUiMode.store(static_cast<int>(WalkmanUiMode::Off), std::memory_order_release);
 		mMatchPhase.store(static_cast<int>(MatchPhase::Idle), std::memory_order_release);
-		MarkInteractionLocked(nowMs);
 		log::Info("MatchMusic: player selected NATIVE audio for this round.");
 	}
 
 	void WalkmanController::OnStopAndClose()
 	{
 		std::lock_guard<std::mutex> lk(mMutex);
+		mSkippedNativeWhileNear = true;
 		BeginMatchFadeOutLocked("user_stop");
-	}
-
-	void WalkmanController::OnToggleMinimize(uint64_t nowMs)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		const auto cur = static_cast<WalkmanUiMode>(mUiMode.load());
-		if (cur == WalkmanUiMode::PickerOpen)
-		{
-			mPointerMode.store(false, std::memory_order_release);
-			mPlaylistExpanded.store(false, std::memory_order_release);
-			mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
-		}
-		else if (cur == WalkmanUiMode::PlayingMinimized)
-		{
-			mPointerMode.store(true, std::memory_order_release);
-			mUiMode.store(static_cast<int>(WalkmanUiMode::PickerOpen), std::memory_order_release);
-			MarkInteractionLocked(nowMs);
-		}
-	}
-
-	void WalkmanController::MoveSelection(int delta)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		if (mQueue.empty()) return;
-		const int n = static_cast<int>(mQueue.size());
-		int idx = static_cast<int>(mSelectedRow) + delta;
-		while (idx < 0) idx += n;
-		mSelectedRow = static_cast<size_t>(idx % n);
-		MarkInteractionLocked(GetTickCount64());
-	}
-
-	void WalkmanController::CyclePlaylist(int delta)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		if (mPlaylists.empty()) return;
-		auto it = std::find(mPlaylists.begin(), mPlaylists.end(), mActivePlaylist);
-		int idx = (it == mPlaylists.end()) ? 0 : static_cast<int>(it - mPlaylists.begin());
-		const int n = static_cast<int>(mPlaylists.size());
-		idx = (idx + delta + n) % n;
-		mActivePlaylist = mPlaylists[idx];
-		mCfg.lastPlaylist = mActivePlaylist;
-		mConfigDirty = true;
-		RebuildQueueLocked(static_cast<uint32_t>(GetTickCount64()));
-		MarkInteractionLocked(GetTickCount64());
-	}
-
-	void WalkmanController::PlaySelected(uint64_t nowMs)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		if (mQueue.empty()) return;
-		const size_t gi = mQueue[mSelectedRow % mQueue.size()];
-		const auto phase = static_cast<MatchPhase>(mMatchPhase.load(std::memory_order_acquire));
-		if (mCfg.matchOnlyMode && (phase == MatchPhase::SelectTrack || phase == MatchPhase::ArmedWaitingIntro) && !mMatchActiveAudio)
-		{
-			mArmedGlobalIdx = gi;
-			mCurrentGlobalIdx = gi;
-			mMatchPhase.store(static_cast<int>(MatchPhase::ArmedWaitingIntro), std::memory_order_release);
-			mPointerMode.store(false, std::memory_order_release);
-			mPlaylistExpanded.store(false, std::memory_order_release);
-			mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
-			if (mAudio && mCfg.clickSfx) mAudio->PlayClickSfx(true);
-			log::Info("MatchMusic ARMED track index=%zu (waiting for %s intro/load)", gi,
-				mMatchSource == MatchSource::Jukebox ? "JUKEBOX" : "SHUM");
-			return;
-		}
-		PlayQueuePosLocked(mSelectedRow, 0.4f, nowMs);
 	}
 
 	void WalkmanController::PlayGlobalTrack(size_t idx, uint64_t nowMs)
@@ -454,22 +416,18 @@ namespace cw
 		auto it = std::find(mQueue.begin(), mQueue.end(), idx);
 		if (it != mQueue.end()) mQueueCursor = mSelectedRow = static_cast<size_t>(it - mQueue.begin());
 		const auto phase = static_cast<MatchPhase>(mMatchPhase.load(std::memory_order_acquire));
-		// In exclusive match mode, picking from the "Select your own song" screen ARMS the song until intro finishes!
-		if (mCfg.matchOnlyMode && (phase == MatchPhase::SelectTrack || phase == MatchPhase::ArmedWaitingIntro) && !mMatchActiveAudio)
+		// Before entering the match (standing near SHUM/Jukebox), picking a song arms it until intro/load finishes!
+		if ((phase == MatchPhase::SelectTrack || phase == MatchPhase::ArmedWaitingIntro) && !mMatchActiveAudio)
 		{
 			mArmedGlobalIdx = idx;
 			mCurrentGlobalIdx = idx;
 			mMatchPhase.store(static_cast<int>(MatchPhase::ArmedWaitingIntro), std::memory_order_release);
-			mPointerMode.store(false, std::memory_order_release);
-			mPlaylistExpanded.store(false, std::memory_order_release);
-			mUiMode.store(static_cast<int>(WalkmanUiMode::PlayingMinimized), std::memory_order_release);
 			if (mAudio && mCfg.clickSfx) mAudio->PlayClickSfx(true);
-			MarkInteractionLocked(nowMs);
-			log::Info("MatchMusic ARMED track index=%zu (waiting for %s intro/load)", idx,
+			log::Info("MatchMusic ARMED track index=%zu (source=%s)", idx,
 				mMatchSource == MatchSource::Jukebox ? "JUKEBOX" : "SHUM");
 			return;
 		}
-		StartTrackNowLocked(idx, 0.4f, nowMs);
+		StartTrackNowLocked(idx, 0.35f, nowMs);
 	}
 
 	void WalkmanController::TogglePlayPause(uint64_t nowMs)
@@ -478,7 +436,6 @@ namespace cw
 		if (!mAudio) return;
 		if (!mAudio->GetSnapshot().hasTrack && !mQueue.empty()) PlayQueuePosLocked(mSelectedRow, mCfg.fadeInSec, nowMs);
 		else mAudio->ToggleUserPaused();
-		MarkInteractionLocked(nowMs);
 	}
 
 	void WalkmanController::NextTrack(bool autoAdvance, uint64_t nowMs)
@@ -497,20 +454,9 @@ namespace cw
 		PlayQueuePosLocked((mQueueCursor + mQueue.size() - 1) % mQueue.size(), 0.25f, nowMs);
 	}
 
-	void WalkmanController::SeekDelta(double deltaSec, uint64_t nowMs)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		if (!mAudio) return;
-		auto snap = mAudio->GetSnapshot();
-		if (!snap.hasTrack) return;
-		double target = std::max(0.0, snap.positionSec + deltaSec);
-		if (snap.durationSec > 0.0) target = std::min(target, snap.durationSec);
-		mAudio->SeekSeconds(target);
-		MarkInteractionLocked(nowMs);
-	}
-
 	void WalkmanController::SetVolumePreset(int presetPct, uint64_t nowMs)
 	{
+		(void)nowMs;
 		std::lock_guard<std::mutex> lk(mMutex);
 		mCfg.volume = std::clamp(presetPct, 0, 100);
 		mConfigDirty = true;
@@ -519,7 +465,6 @@ namespace cw
 			mAudio->SetUserVolume(static_cast<float>(mCfg.volume) / 100.0f);
 			mAudio->SetMaxOutputGain(mCfg.maxOutputGain);
 		}
-		MarkInteractionLocked(nowMs);
 		log::Info("MatchMusic volume preset -> %d%% (cap=%.2f)", mCfg.volume, mCfg.maxOutputGain);
 	}
 
@@ -528,52 +473,31 @@ namespace cw
 		std::lock_guard<std::mutex> lk(mMutex);
 		mCfg.shuffle = !mCfg.shuffle; mConfigDirty = true;
 		RebuildQueueLocked(static_cast<uint32_t>(nowMs));
-		MarkInteractionLocked(nowMs);
 	}
 
 	void WalkmanController::CycleRepeat(uint64_t nowMs)
 	{
+		(void)nowMs;
 		std::lock_guard<std::mutex> lk(mMutex);
 		mCfg.repeat = static_cast<RepeatMode>((static_cast<int>(mCfg.repeat) + 1) % 3);
 		mConfigDirty = true;
-		MarkInteractionLocked(nowMs);
-	}
-
-	void WalkmanController::ToggleLikeSelected(uint64_t nowMs)
-	{
-		std::lock_guard<std::mutex> lk(mMutex);
-		if (mQueue.empty() || mSelectedRow >= mQueue.size()) return;
-		const std::string& rel = mLib.tracks[mQueue[mSelectedRow]].relPathUtf8;
-		if (mLiked.count(rel)) mLiked.erase(rel); else mLiked.insert(rel);
-		std::vector<std::string> vec(mLiked.begin(), mLiked.end());
-		SavePlaylist(mMusicRoot, "Liked", vec);
-		MarkInteractionLocked(nowMs);
 	}
 
 	void WalkmanController::ToggleLikeGlobal(size_t idx, uint64_t nowMs)
 	{
+		(void)nowMs;
 		std::lock_guard<std::mutex> lk(mMutex);
 		if (idx >= mLib.tracks.size()) return;
 		const std::string& rel = mLib.tracks[idx].relPathUtf8;
 		if (mLiked.count(rel)) mLiked.erase(rel); else mLiked.insert(rel);
 		std::vector<std::string> vec(mLiked.begin(), mLiked.end());
 		SavePlaylist(mMusicRoot, "Liked", vec);
-		MarkInteractionLocked(nowMs);
-	}
-
-	void WalkmanController::SetPlaylistExpanded(bool expanded, uint64_t nowMs)
-	{
-		mPlaylistExpanded.store(expanded, std::memory_order_release);
-		std::lock_guard<std::mutex> lk(mMutex);
-		MarkInteractionLocked(nowMs);
 	}
 
 	void WalkmanController::TogglePlaylistExpanded(uint64_t nowMs)
 	{
-		const bool next = !mPlaylistExpanded.load(std::memory_order_acquire);
-		mPlaylistExpanded.store(next, std::memory_order_release);
-		std::lock_guard<std::mutex> lk(mMutex);
-		MarkInteractionLocked(nowMs);
+		(void)nowMs;
+		mPlaylistExpanded.store(!mPlaylistExpanded.load(std::memory_order_acquire), std::memory_order_release);
 	}
 
 	void WalkmanController::SetPlaylistByName(const std::string& name, uint64_t nowMs)
@@ -584,21 +508,18 @@ namespace cw
 		mCfg.lastPlaylist = name;
 		mConfigDirty = true;
 		RebuildQueueLocked(static_cast<uint32_t>(nowMs));
-		MarkInteractionLocked(nowMs);
 	}
 
 	void WalkmanController::SeekFraction(float frac01, uint64_t nowMs)
 	{
+		(void)nowMs;
 		std::lock_guard<std::mutex> lk(mMutex);
 		if (!mAudio) return;
 		auto snap = mAudio->GetSnapshot();
 		if (!snap.hasTrack || snap.durationSec <= 0.0) return;
 		double t = std::clamp(static_cast<double>(frac01), 0.0, 1.0) * snap.durationSec;
 		mAudio->SeekSeconds(t);
-		MarkInteractionLocked(nowMs);
 	}
-
-	void WalkmanController::SetPointerMode(bool on) { mPointerMode.store(on, std::memory_order_release); }
 
 	WalkmanSnapshot WalkmanController::GetSnapshot()
 	{
@@ -607,7 +528,7 @@ namespace cw
 		s.uiMode = static_cast<WalkmanUiMode>(mUiMode.load(std::memory_order_acquire));
 		s.matchPhase = static_cast<MatchPhase>(mMatchPhase.load(std::memory_order_acquire));
 		s.matchSource = mMatchSource;
-		s.pointerMode = mPointerMode.load(std::memory_order_acquire);
+		s.interactiveMenu = mInteractiveMenu.load(std::memory_order_acquire);
 		s.playlistExpanded = mPlaylistExpanded.load(std::memory_order_acquire);
 		s.config = mCfg;
 		s.playlists = mPlaylists;
@@ -619,6 +540,7 @@ namespace cw
 		s.selectedRow = mSelectedRow;
 		s.yieldedFull = mYieldedFull;
 		s.hiddenByMenu = mHiddenByMenu;
+		s.nearDistMeters = mNearDistMeters;
 		s.yieldReason = mYieldReason;
 		s.hasArmedTrack = (mArmedGlobalIdx < mLib.tracks.size());
 		if (s.hasArmedTrack) s.armedTrackTitle = mLib.tracks[mArmedGlobalIdx].title;
